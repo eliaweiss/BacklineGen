@@ -1,0 +1,102 @@
+"""Fast tests (no models, no audio): chord names, meters, arrangement, MIDI timing."""
+
+import mido
+import numpy as np
+import pytest
+
+from ai_midi_backtrack.arrange import STYLES, arrange, keys_voicing
+from ai_midi_backtrack.chords import Chord, bar_cell, parse_cell, parse_harte, parse_name
+from ai_midi_backtrack.meter import change_scores, find_phase, parse_meter, template
+from ai_midi_backtrack.midi import build_midi, grid_time, note_on_times
+
+
+@pytest.mark.parametrize("name,root,quality,bass", [
+    ("Am", 9, "m", None), ("D5", 2, "5", None), ("G7", 7, "7", None), ("Fmaj7", 5, "maj7", None),
+    ("C/E", 0, "", 4), ("Bbm7b5", 10, "m7b5", None), ("F#sus4", 6, "sus4", None),
+])
+def test_parse_name(name, root, quality, bass):
+    ch = parse_name(name)
+    assert (ch.root, ch.quality, ch.bass) == (root, quality, bass)
+
+
+def test_parse_name_roundtrip_and_none():
+    assert parse_name("N") is None
+    for n in ["Am", "D5", "C/E", "Eb7", "F#m"]:
+        assert parse_name(n).name == n
+    with pytest.raises(ValueError):
+        parse_name("H7")
+
+
+def test_parse_harte():
+    assert parse_harte("A:min") == Chord(9, "m")
+    assert parse_harte("D:maj") == Chord(2, "")
+    assert parse_harte("D:min/5") == Chord(2, "m", 9)
+    assert parse_harte("G:7") == Chord(7, "7")
+    assert parse_harte("N") is None
+
+
+def test_parse_meter():
+    assert parse_meter("auto") is None
+    assert parse_meter("4") == [2, 2]
+    assert parse_meter("3+2") == [3, 2]
+    assert parse_meter("6/8") == [3, 3]
+    assert parse_meter("2+2+3") == [2, 2, 3]
+
+
+def test_find_phase_recovers_downbeat():
+    grouping = [3, 2]
+    rng = np.random.default_rng(0)
+    acc = np.tile(template(grouping), 40) + rng.normal(0, 0.3, 200)
+    acc = np.roll(acc, 2)  # first "1" is at beat 2
+    phase, sections = find_phase(acc, grouping)
+    assert phase == 2 and set(sections) == {2}
+
+
+def test_power_chord_voicing_has_no_third():
+    v = keys_voicing(parse_name("D5"), None)
+    assert {p % 12 for p in v} == {2, 9}
+
+
+def test_groove_follows_grouping():
+    for grouping, kicks, snares in (([3, 2], [0, 3], [2, 4]), ([2, 2], [0, 2], [1, 3])):
+        bars = [[parse_name("Am")] * len(grouping)]
+        notes = arrange(bars, [0], grouping, STYLES["basic"], humanize=0)
+        assert sorted(n.start for n in notes if n.track == "drums" and n.pitch == 36) == kicks
+        assert sorted(n.start for n in notes if n.track == "drums" and n.pitch == 37) == snares
+
+
+def test_midi_tempo_map_follows_free_tempo(tmp_path):
+    rng = np.random.default_rng(1)
+    grid = 0.37 + np.cumsum(rng.uniform(0.30, 0.45, 60))  # drifting tempo, first beat at ~0.7 s
+    chords = [[parse_name(c)] * 2 for c in ["Am", "D5", "C", "D5"] * 3]
+    bar_beat0 = list(range(0, 60, 5))
+    notes = arrange(chords, bar_beat0, [3, 2], STYLES["basic"])
+    mid = build_midi(notes, grid, 0, 5, [(0, "bar 1: Am")])
+    path = tmp_path / "t.mid"
+    mid.save(path)
+    got = np.array(sorted(note_on_times(path)))
+    want = np.array(sorted(grid_time(grid, n.start) for n in notes))
+    assert len(got) == len(want)
+    assert np.max(np.abs(got - want)) < 0.002  # < 2 ms (tick rounding)
+    ts = [m for m in mido.MidiFile(path).tracks[0] if m.type == "time_signature"]
+    assert (ts[-1].numerator, ts[-1].denominator) == (5, 4)
+
+
+def test_cells():
+    assert parse_cell("Am", 2) == [parse_name("Am")] * 2
+    assert parse_cell("Dm F", 2) == [parse_name("Dm"), parse_name("F")]
+    assert parse_cell("N", 2) == [None, None]
+    with pytest.raises(ValueError):
+        parse_cell("Dm F Gm", 2)
+    assert bar_cell(["Am", "Am"]) == "Am" and bar_cell(["Dm", "F"]) == "Dm F"
+
+
+def test_split_bar_bass_follows_chord_change():
+    notes = arrange([parse_cell("Dm F", 2)], [0], [2, 2], STYLES["basic"], humanize=0)
+    bass = sorted((n.start, n.pitch % 12) for n in notes if n.track == "bass")
+    assert bass == [(0, 2), (2, 5)]  # D root on 1, F root on 3 (not the fifth of D)
+
+
+def test_chord_changes_vote_for_bar_starts():
+    sc = change_scores(np.array([2.0, 6.0, 10.0, 14.0]), [2, 2])  # changes every 4 beats from beat 2
+    assert int(np.argmax(sc)) == 2

@@ -1,0 +1,164 @@
+"""Rule-based arranger: bass, keys and drums from the bar grouping and the chord chart.
+
+Every pattern is written in beats relative to the bar start and derived from the
+grouping (e.g. 3+2), so any meter works: group starts are the strong beats,
+the last beat of each group carries the backbeat. In 4/4 (2+2) this gives the
+usual kick on 1 and 3, snare on 2 and 4.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .chords import QUALITIES, Chord
+
+BASS_LOW = 28          # E1: bass roots are placed in E1..D#2
+KEYS_CENTER = 62       # D4: keys voicings stay around here
+KEYS_RANGE = (50, 79)  # D3..G5
+
+
+@dataclass(frozen=True)
+class Note:
+    track: str        # "bass" | "keys" | "drums"
+    pitch: int
+    start: float      # global beat index (fractional), grid beat 0 = first tracked beat
+    end: float
+    velocity: int
+
+
+@dataclass(frozen=True)
+class Style:
+    bass: str    # "root-fifth" | "whole" | "eighths"
+    keys: str    # "stabs" | "pad" | "none"
+    drums: str   # "groove" | "light" | "none"
+    snare: int   # GM drum note for the backbeat: 37 side stick, 38 snare
+
+
+STYLES = {
+    "basic": Style(bass="root-fifth", keys="stabs", drums="groove", snare=37),
+    "sparse": Style(bass="whole", keys="pad", drums="light", snare=37),
+    "driving": Style(bass="eighths", keys="stabs", drums="groove", snare=38),
+}
+
+KICK, HAT, CRASH = 36, 42, 49
+
+
+def group_starts(grouping: list[int]) -> list[int]:
+    return list(np.cumsum([0] + grouping[:-1]))
+
+
+def bass_pitch(pc: int) -> int:
+    return BASS_LOW + (pc - BASS_LOW) % 12
+
+
+def keys_voicing(ch: Chord, prev: list[int] | None) -> list[int]:
+    """Close-position voicing (with inversions) nearest the previous one (voice leading)."""
+    pcs = sorted({(ch.root + i) % 12 for i in QUALITIES[ch.quality]})
+    if ch.quality == "5":
+        pcs = [ch.root, (ch.root + 7) % 12]
+    cands = []
+    for inv in range(len(pcs)):
+        order = pcs[inv:] + pcs[:inv]
+        for base in range(KEYS_RANGE[0], KEYS_RANGE[0] + 12):
+            if base % 12 != order[0]:
+                continue
+            v, last = [], base - 1
+            for pc in order:
+                p = last + 1 + (pc - (last + 1)) % 12
+                v.append(p)
+                last = p
+            if ch.quality == "5":
+                v.append(v[0] + 12)  # root-fifth-octave
+            if v[-1] <= KEYS_RANGE[1]:
+                cands.append(v)
+    if prev:
+        return min(cands, key=lambda v: abs(np.mean(v) - np.mean(prev)) + 0.1 * abs(len(v) - len(prev)))
+    return min(cands, key=lambda v: abs(np.mean(v) - KEYS_CENTER))
+
+
+def arrange(chords: list[list[Chord | None]], bar_beat0: list[int], grouping: list[int], style: Style,
+            count_in: bool = True, seed: int = 0, humanize: int = 6) -> list[Note]:
+    """chords[k][i] is the chord of beat group i in bar k (None = no chord).
+
+    Bar k starts at grid beat bar_beat0[k]. A bar with the same chord in every
+    group is a one-chord bar; otherwise the bass and keys change with the groups.
+    """
+    rng = np.random.default_rng(seed)
+    n = sum(grouping)
+    starts = group_starts(grouping)
+    notes: list[Note] = []
+    prev_voicing = None
+    was_silent = True
+
+    def vel(v):
+        return int(np.clip(v + rng.integers(-humanize, humanize + 1), 1, 127))
+
+    def add(track, pitch, b0, pos, length, v):
+        notes.append(Note(track, pitch, b0 + pos, b0 + pos + length, vel(v)))
+
+    for gcs, b0 in zip(chords, bar_beat0):
+        if all(c is None for c in gcs):
+            if count_in and style.drums != "none":
+                for k in range(n):
+                    add("drums", HAT, b0, k, 0.25, 60 if k == 0 else 45)
+            was_silent = True
+            continue
+
+        for i, (s, g, ch) in enumerate(zip(starts, grouping, gcs)):
+            if ch is None:
+                continue
+            changed = i == 0 or gcs[i] != gcs[i - 1]
+            # beats until the chord changes (for held notes)
+            j = i
+            run = 0
+            while j < len(grouping) and gcs[j] == ch:
+                run += grouping[j]
+                j += 1
+
+            # Bass
+            root = bass_pitch(ch.bass_pc)
+            fifth = root + (6 if ch.quality in ("dim", "dim7", "m7b5") else 7)
+            if style.bass == "root-fifth":
+                pitch = root if (changed or i % 2 == 0) else fifth
+                add("bass", pitch, b0, s, g - 0.3, 100 if i == 0 else 90)
+            elif style.bass == "whole" and changed:
+                add("bass", root, b0, s, run - 0.2, 95)
+            elif style.bass == "eighths":
+                for k in range(2 * g):
+                    add("bass", root, b0, s + k / 2, 0.45, 100 if k == 0 else 76)
+
+            # Keys
+            if changed:
+                prev_voicing = keys_voicing(ch, prev_voicing)
+            voicing = prev_voicing
+            if style.keys == "stabs":
+                hits = [(s, min(1.5, g - 0.3), 78 if i == 0 else 72)]
+                if g >= 3:
+                    hits.append((s + 2, 0.7, 58))
+                if i == len(grouping) - 1:
+                    hits.append((n - 0.5, 0.4, 50))
+                for pos, length, v in hits:
+                    for jj, p in enumerate(voicing):
+                        add("keys", p, b0, pos, length, v - 4 * jj)
+            elif style.keys == "pad" and changed:
+                for jj, p in enumerate(voicing):
+                    add("keys", p, b0, s, run - 0.1, 64 - 3 * jj)
+
+        # Drums (bar level)
+        if style.drums == "groove":
+            for i, (s, g) in enumerate(zip(starts, grouping)):
+                add("drums", KICK, b0, s, 0.25, 112 if i == 0 else 96)
+                if g >= 2:
+                    add("drums", style.snare, b0, s + g - 1, 0.25, 84 if i == len(grouping) - 1 else 72)
+            for k in range(n):
+                add("drums", HAT, b0, k, 0.25, 70 if k in starts else 58)
+                add("drums", HAT, b0, k + 0.5, 0.25, 38)
+        elif style.drums == "light":
+            add("drums", KICK, b0, 0, 0.25, 100)
+            add("drums", style.snare, b0, n - 1, 0.25, 70)
+            for k in range(n):
+                add("drums", HAT, b0, k, 0.25, 48)
+        if was_silent and style.drums != "none":
+            add("drums", CRASH, b0, 0, 1.0, 90)  # mark the entry after silence / count-in
+        was_silent = False
+    return notes

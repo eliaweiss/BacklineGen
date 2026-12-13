@@ -1,0 +1,36 @@
+[project]
+name = "ai-midi-backtrack"
+version = "0.1.0"
+description = "Turn a solo guitar or piano recording into a MIDI backing track (bass, keys, drums) that follows its tempo, bars and chords. Runs locally, no LLM."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "beat-this>=1.1",     # beat tracking (CPJKU, MIT)
+    "lv-chordia>=1.1",    # chord recognition (MIT)
+    "librosa>=0.10",
+    "mido>=1.3",
+    "numpy",
+    "soundfile",
+    "torch",
+]
+
+[project.scripts]
+backtrack = "ai_midi_backtrack.cli:main"
+backtrack-stems = "ai_midi_backtrack.separate:main"
+
+[project.optional-dependencies]
+stems = ["demucs>=4.1"]   # stem separation (Meta, MIT): backtrack-stems, backtrack --isolate
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_midi_backtrack"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
