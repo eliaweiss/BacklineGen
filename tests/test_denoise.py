@@ -20,9 +20,15 @@ FAKE_SEPARATOR = r'''#!{py}
 import sys, pathlib, soundfile as sf
 a = sys.argv[1:]
 src, out = pathlib.Path(a[0]), pathlib.Path(a[a.index("--output_dir") + 1])
+if pathlib.Path(sys.argv[0]).with_suffix(".fail").exists():
+    sys.stderr.write("  0%|  | 0/7 [00:00<?, ?it/s]\rTraceback ...\nRuntimeError: MPS backend out of memory\n")
+    sys.exit(1)
+sys.stderr.write(" 43%|####   | 3/7 [00:12<00:16,  4.1s/it]\r100%|#######| 7/7 [00:29<00:00,  4.2s/it]\n")
 assert a[a.index("--normalization") + 1] == "1.0"
 x, sr = sf.read(src, always_2d=True)
 assert sr == 44100 and x.shape[1] == 2
+if abs(x).max() > 1.0:   # like audio-separator --normalization 1.0: scales down, never restores
+    x = x / abs(x).max()
 out.mkdir(parents=True, exist_ok=True)
 model = a[a.index("-m") + 1]
 sf.write(out / f"{{src.stem}}_(dry)_{{model[:-5]}}.wav", x * 0.5, sr)     # "clean" = half
@@ -49,11 +55,11 @@ def _script(path, text):
     return path
 
 
-def _noisy(path, sr, channels, seconds=3.0):
+def _noisy(path, sr, channels, seconds=3.0, amp=0.3):
     rng = np.random.default_rng(0)
     t = np.arange(int(seconds * sr)) / sr
     chirp = np.sin(2 * np.pi * (100 * t + 600 * t ** 2))  # 100 Hz -> 3.7 kHz: no periodic match at a wrong lag
-    x = 0.3 * chirp[:, None] + rng.normal(0, 0.01, (len(t), channels))
+    x = amp * chirp[:, None] + rng.normal(0, 0.01, (len(t), channels))
     sf.write(path, x.astype(np.float32), sr, subtype="FLOAT")
     return x
 
@@ -74,7 +80,9 @@ def test_music_keeps_rate_channels_length_and_caches(tmp_path, fakes, sr, channe
     x = _noisy(src, sr, channels)
     dst = denoise.default_output(src)
     assert dst.name == "my_song_(live)_denoised.wav"
-    r = denoise.denoise_music(src, dst, "aggressive", log=lambda m: None)
+    logs = []
+    r = denoise.denoise_music(src, dst, "aggressive", log=logs.append)
+    assert any("denoising: 100% (7/7" in m for m in logs)
     y, ysr = sf.read(r["output"], always_2d=True)
     assert ysr == sr and y.shape == x.shape
     db = lambda v: 20 * np.log10(np.sqrt(np.mean(v ** 2)) + 1e-12)
@@ -89,6 +97,16 @@ def test_music_keeps_rate_channels_length_and_caches(tmp_path, fakes, sr, channe
     assert len(calls.read_text().split()) == 2
 
 
+def test_music_keeps_level_of_hot_input(tmp_path, fakes):
+    """Decoded mp3s often peak above 0 dBFS; the level must survive audio-separator's peak scaling."""
+    src = tmp_path / "hot.wav"
+    x = _noisy(src, 44100, 1, 2.0, amp=1.5)
+    r = denoise.denoise_music(src, tmp_path / "hot_denoised.wav", log=lambda m: None)
+    y, _ = sf.read(r["output"])
+    assert np.abs(y).max() > 0.74  # 0.5 * 1.5: not clipped, not scaled down
+    assert np.allclose(y, 0.5 * x[:, 0], atol=1e-4)
+
+
 def test_music_errors(tmp_path, fakes, monkeypatch):
     src = tmp_path / "a.wav"
     _noisy(src, 44100, 1)
@@ -96,6 +114,11 @@ def test_music_errors(tmp_path, fakes, monkeypatch):
         denoise.denoise_music(src, tmp_path / "b.wav", "max")
     with pytest.raises(ValueError, match="differ"):
         denoise.denoise_music(src, src)
+    fakes[0].with_suffix(".fail").touch()
+    with pytest.raises(RuntimeError, match="MPS backend out of memory") as e:
+        denoise.denoise_music(src, tmp_path / "b.wav", log=lambda m: None)
+    assert "it/s]" not in str(e.value)  # progress bars are not part of the error
+    fakes[0].with_suffix(".fail").unlink()
     monkeypatch.setenv("BACKLINEGEN_AUDIO_SEPARATOR", "")
     monkeypatch.setattr(denoise.shutil, "which", lambda name: None)
     monkeypatch.setattr(denoise.pathlib.Path, "home", lambda: tmp_path)

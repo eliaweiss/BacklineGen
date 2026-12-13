@@ -18,8 +18,11 @@
   .card {
     background: radial-gradient(circle at 12% 0%, rgba(124, 83, 255, 0.20), transparent 40%),
                 radial-gradient(circle at 92% 30%, rgba(35, 214, 255, 0.10), transparent 40%), var(--bg);
-    border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px 12px; user-select: none;
+    border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px 12px;
+    user-select: text; -webkit-user-select: text;  /* title, times, bars, selection, links: selectable and copyable */
   }
+  /* controls and the waveform: dragging there seeks / selects audio, not text */
+  .wave-wrap, canvas, button, input[type=range], select, .icon, .phl, .zoom { user-select: none; -webkit-user-select: none; }
   header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
   .icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center;
           background: rgba(124, 92, 255, 0.16); color: #b69bff; flex: none; }
@@ -52,6 +55,8 @@
   .play:hover { filter: brightness(1.1); background: linear-gradient(135deg, #7c5cff, #4f7cff 60%, #23d6ff); }
   .time { font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 600; }
   .time .cur { color: #b69bff; } .time .dur { color: var(--muted); font-size: 13px; font-weight: 500; }
+  .barpos { font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--muted); padding: 3px 8px;
+            border: 1px solid var(--line); border-radius: 999px; user-select: text; white-space: nowrap; }
   .group { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 11px; border: 1px solid var(--line);
            background: rgba(17, 22, 58, 0.6); }
   .label { color: var(--muted); font-size: 12px; margin-right: 2px; }
@@ -93,7 +98,16 @@
   body.page .card { max-width: 1180px; margin: 0 auto; padding: 20px 22px 16px; }
   body.page canvas { height: 240px; }
   body.page .title { font-size: 18px; }
-  .status { color: var(--muted); font-size: 13px; padding: 40px 0; text-align: center; }
+  .status { color: var(--muted); font-size: 13px; padding: 40px 0; text-align: center; user-select: text; overflow-wrap: anywhere; }
+  .export .res { user-select: text; }
+  /* a link the host would not open: selectable field + copy button */
+  .linkbox { display: flex; gap: 6px; align-items: center; margin: 8px auto 0; max-width: 720px; width: 100%; }
+  .linkbox input { flex: 1; min-width: 0; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+                   background: rgba(5, 8, 24, 0.6); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px;
+                   user-select: text; -webkit-user-select: text; cursor: text; }
+  .linkbox input:focus { outline: 1px solid var(--sel-edge); }
+  .linkbox button { flex: none; }
+  .export .linkbox { margin: 0; flex: 1 1 260px; }
   svg { width: 16px; height: 16px; fill: currentColor; }
   .play svg { width: 20px; height: 20px; }
 </style>
@@ -129,6 +143,10 @@
     </button>
     <button id="fwd" title="Forward 5 s (→)">5s<svg viewBox="0 0 24 24"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg></button>
     <div class="time"><span class="cur" id="cur">0:00.00</span> <span class="dur">/ <span id="dur">0:00.00</span></span></div>
+    <span class="barpos" id="barPos" hidden></span>
+    <button id="copyPos" title="Copy the playhead position (or the selection) in bars and seconds, to paste into the chat (C)">
+      <svg viewBox="0 0 24 24"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg><span id="copyPosLabel">Copy position</span>
+    </button>
     <div class="spacer"></div>
     <div class="group">
       <span class="label">Speed</span>
@@ -175,7 +193,7 @@
       <span id="expAct" style="flex:none"></span>
     </div>
   </div>
-  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · Home/0 song start · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed · ⌘/Ctrl + scroll or pinch to zoom</div>
+  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · Home/0 song start · ←/→ 5 s · [ ] set selection · S selection start · L loop · C copy position · −/+ speed · ⌘/Ctrl + scroll or pinch to zoom</div>
 </div>
 
 <script id="bg-data" type="application/json">/*__BACKLINEGEN_DATA__*/null</script>
@@ -270,11 +288,12 @@
       for (const m of d.markers) {
         const x = Math.round((m.t / D - f0) / fs * W);
         if (x < -1 || x > W + 1) continue;
-        c.fillStyle = m.label ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.08)";
+        const strong = m.change !== undefined ? m.change : !!m.label;  // older payloads: label only on change
+        c.fillStyle = strong ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.08)";
         c.fillRect(x, top, Math.max(1, dpr * 0.6), bottom - top);
         if (m.label && x - lastLabelX > 8 * dpr && x + c.measureText(m.label).width + 4 * dpr < W) {  // own strip
           c.fillStyle = "rgba(255,255,255,0.22)"; c.fillRect(x, bottom, Math.max(1, dpr * 0.6), strip);
-          c.fillStyle = "rgba(244,247,255,0.82)";
+          c.fillStyle = strong ? "rgba(244,247,255,0.82)" : "rgba(244,247,255,0.5)";
           c.fillText(m.label, x + 3 * dpr, bottom + strip - 4 * dpr);
           lastLabelX = x + c.measureText(m.label).width;
         }
@@ -531,7 +550,7 @@
   // ── transport ───────────────────────────────────────────────────────────
   function tick() {
     if (S.sel && S.loop && !audio.paused && audio.currentTime >= S.sel.end - 0.01) audio.currentTime = S.sel.start;
-    $("cur").textContent = fmt(audio.currentTime);
+    showTime();
     if (!S.drag && performance.now() - S.userScrollAt > 2500) reveal(false);
     draw();
     S.raf = audio.paused ? 0 : requestAnimationFrame(tick);
@@ -551,7 +570,7 @@
   }
   function seek(t) {
     audio.currentTime = Math.max(0, Math.min(dur() || 0, t));
-    $("cur").textContent = fmt(audio.currentTime);
+    showTime();
     reveal(true);
     draw();
   }
@@ -570,6 +589,7 @@
                                      : "none - drag on the waveform";
     $("toSel").disabled = !S.sel; $("selClear").disabled = !S.sel;
     $("zoomSel").disabled = !S.sel;
+    $("copyPosLabel").textContent = S.sel ? "Copy selection" : "Copy position";
     if (typeof updateExportRow === "function") updateExportRow();
     draw();
   }
@@ -602,9 +622,17 @@
   async function openInTab() {
     const d = S.data || {};
     const frag = stateFragment();
-    const url = d.tab_url ? d.tab_url + frag : null;
+    let url = d.tab_url ? d.tab_url + frag : null;
     audio.pause();
     const tried = [];
+    // The tab_url in the tool result points at the web server of the process that drew this card. After the
+    // host restarts the MCP server that port is gone, so ask the running server for the player's current URL.
+    if (hostCaps.serverTools && d.audio_token) {
+      try {
+        const r = await request("tools/call", { name: "player_tab_url", arguments: { token: d.audio_token, fragment: frag } });
+        if (r && !r.isError && r.structuredContent && r.structuredContent.url) url = r.structuredContent.url;
+      } catch (e) { /* an older server without the tool: keep the card's URL */ }
+    }
     if (url && hostCaps.openLinks) {
       try {
         const r = await request("ui/open-link", { url });
@@ -623,8 +651,8 @@
       const w = window.open(url, "_blank");
       if (w) { flash("Opened in a new tab"); return; }
     }
-    status(url ? `Could not open a tab (${tried.join("; ") || "popup blocked"}). Open it yourself: ${url}`
-               : "This player has no tab link (the server could not start its local web page).");
+    if (url) statusLink(`Could not open a tab (${tried.join("; ") || "popup blocked"}). Copy the link and open it yourself:`, url);
+    else status("This player has no tab link (the server could not start its local web page).");
   }
   // ── export the mix (rendered by the MCP server from the original audio) ──────
   async function openUrl(url) {
@@ -668,7 +696,9 @@
       res.append("Saved ", b, ` · ${fmtShort(out.duration_s || 0)}${out.normalized_db ? ` · lowered ${Math.abs(out.normalized_db)} dB` : ""} `);
       if (out.url) {
         const a = document.createElement("a"); a.textContent = inFrame ? "Open" : "Download";
-        if (inFrame) a.onclick = async () => { if (!(await openUrl(out.url))) res.textContent = `Open it yourself: ${out.url}`; };
+        if (inFrame) a.onclick = async () => {
+          if (!(await openUrl(out.url))) { res.textContent = "Could not open it - copy the link:"; act.replaceChildren(linkBox(out.url)); }
+        };
         else { a.href = out.url; a.download = name; }
         act.append(a);
       }
@@ -775,7 +805,8 @@
   });
   canvas.addEventListener("pointercancel", () => { S.drag = null; });
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" && e.key !== " ") return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;  // ⌘C, browser zoom etc. stay with the browser
+    if (e.target.tagName === "INPUT" && (e.key !== " " || e.target.type === "text")) return;
     const k = e.key;
     if (k === " ") { e.preventDefault(); if (!e.repeat) togglePlay(); }
     else if (k === "Home" || k === "0") { e.preventDefault(); seek(0); }
@@ -785,6 +816,7 @@
     else if (k === "]") $("selEnd").click();
     else if (k === "s" || k === "S") $("toSel").click();
     else if (k === "l" || k === "L") $("loop").click();
+    else if (k === "c" || k === "C") copyPosition();
     else if (k === "-" || k === "_") $("slower").click();
     else if (k === "+" || k === "=") $("faster").click();
   });
@@ -794,6 +826,93 @@
   new ResizeObserver(() => layout()).observe($("waveWrap"));
 
   function status(msg) { const s = $("status"); s.hidden = !msg; s.textContent = msg || ""; }
+
+  // ── position in bars (from the chord chart's bar lines) ───────────────────
+  // markers: [{t, label, bar, beats}] - one per bar, in time order.
+  function barAt(t) {
+    const ms = (S.data && S.data.markers) || [];
+    if (!ms.length || t < ms[0].t - 1e-3) return null;
+    let lo = 0, hi = ms.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ms[mid].t <= t + 1e-3) lo = mid; else hi = mid - 1; }
+    const m = ms[lo], i = lo;
+    const end = i + 1 < ms.length ? ms[i + 1].t : (i > 0 ? m.t + (m.t - ms[i - 1].t) : dur());
+    if (i === ms.length - 1 && t >= end) return null;  // after the last bar
+    const frac = Math.max(0, Math.min(0.999, (t - m.t) / Math.max(1e-6, end - m.t)));
+    const beats = m.beats || 0;
+    return { bar: m.bar || i + 1, beat: beats ? 1 + frac * beats : null, beats };
+  }
+  const fmtBar = (p) => `bar ${p.bar}` + (p.beat ? `, beat ${p.beat.toFixed(1)}/${p.beats}` : "");
+  const secs = (t) => `${t.toFixed(2)} s`;
+  function showTime() {
+    const t = audio.currentTime || 0;
+    $("cur").textContent = fmt(t);
+    const p = barAt(t), el = $("barPos");
+    el.hidden = !p;
+    if (p) { const txt = `bar ${p.bar}` + (p.beat ? ` · beat ${Math.floor(p.beat)}` : ""); if (el.textContent !== txt) el.textContent = txt; }
+  }
+  function positionText() {
+    const name = (S.data && S.data.title) || "audio";
+    if (S.sel) {
+      const { start, end } = S.sel;
+      const a = barAt(start), b = barAt(Math.max(start, end - 0.01)), bEnd = barAt(end) || b;
+      const range = `${fmt(start)}–${fmt(end)} = ${start.toFixed(2)}–${end.toFixed(2)} s`;
+      if (a && b) {
+        const bars = a.bar === b.bar ? `bar ${a.bar}` : `bars ${a.bar}–${b.bar}`;
+        return `${name}: ${bars} (from ${fmtBar(a)} to ${fmtBar(bEnd)}; ${range})`;
+      }
+      return `${name}: ${range} (${(end - start).toFixed(2)} s long)`;
+    }
+    const t = audio.currentTime || 0, p = barAt(t);
+    return p ? `${name}: ${fmtBar(p)} (${fmt(t)} = ${secs(t)})` : `${name}: ${fmt(t)} = ${secs(t)}`;
+  }
+  async function copyPosition() {
+    const text = positionText();
+    const ok = await copyText(text);
+    if (ok) flash("Copied"); else statusLink("Copy this and paste it into the chat:", text);
+    if (inFrame && hostCaps.updateModelContext) {  // the AI also sees it, so "this section" works without pasting
+      request("ui/update-model-context", { content: [{ type: "text", text: `The user marked this spot in the player card: ${text}` }] })
+        .catch(() => {});
+    }
+  }
+  $("copyPos").onclick = copyPosition;
+  function statusLink(msg, url) { status(msg); $("status").append(linkBox(url)); }
+
+  // A selectable read-only field holding the URL, plus a Copy button. The card runs in a sandboxed
+  // iframe where navigator.clipboard may be blocked, so fall back to execCommand, then to "press ⌘C".
+  function linkBox(url) {
+    const box = document.createElement("div"); box.className = "linkbox";
+    const inp = document.createElement("input");
+    inp.type = "text"; inp.readOnly = true; inp.value = url; inp.spellcheck = false; inp.setAttribute("aria-label", "link");
+    inp.addEventListener("focus", () => inp.select());
+    inp.addEventListener("click", () => inp.select());
+    const btn = document.createElement("button"); btn.type = "button"; btn.title = "Copy the link";
+    const label = (t) => { btn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/></svg>`; btn.append(t); };
+    label("Copy");
+    let timer = 0;
+    btn.onclick = async () => {
+      const ok = await copyText(url, inp);
+      label(ok ? "Copied" : (/Mac|iP/.test(navigator.platform) ? "Press ⌘C" : "Press Ctrl+C"));
+      if (!ok) { inp.focus(); inp.select(); }
+      clearTimeout(timer); timer = setTimeout(() => label("Copy"), 2500);
+    };
+    box.append(inp, btn);
+    return box;
+  }
+  async function copyText(text, inp) {
+    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } }
+    catch (e) { /* blocked by the iframe's permissions policy: fall back */ }
+    const tmp = inp ? null : document.createElement("textarea");
+    if (tmp) {
+      tmp.value = text; tmp.readOnly = true;
+      tmp.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;user-select:text;-webkit-user-select:text";
+      document.body.append(tmp); inp = tmp;
+    }
+    let ok = false;
+    try { inp.focus(); inp.select(); inp.setSelectionRange(0, text.length); ok = document.execCommand("copy"); }
+    catch (e) { /* ignore */ }
+    if (tmp) { tmp.remove(); window.getSelection && window.getSelection().removeAllRanges(); }
+    return ok;
+  }
 
   // ── data ────────────────────────────────────────────────────────────────
   function load(data, src) {
@@ -808,6 +927,7 @@
     S.base = null; layout();
     setZoom(1, 0, 0);
     if (data.selection) setSel(data.selection[0], data.selection[1]); else setSel(null, null);
+    showTime();
     $("tab").hidden = !(inFrame && (data.tab_url || data.audio_token));
     setupMixer(data);
     if (!inFrame && location.hash) applyFragment(location.hash);

@@ -101,17 +101,39 @@ def keys_voicing(ch: Chord, prev: list[int] | None) -> list[int]:
     return min(cands, key=lambda v: abs(np.mean(v) - KEYS_CENTER))
 
 
+def bass_line_pitches(pcs: list[int | None], prev: int | None) -> list[int | None]:
+    """Pitch classes of a written bass line -> MIDI pitches, each note the octave nearest the one before
+    (so 'G A B C' walks up by step), kept in E1..D#3. None (= hold) stays None."""
+    out, last = [], prev
+    for pc in pcs:
+        if pc is None:
+            out.append(None)
+            continue
+        p = bass_pitch(pc) if last is None else last + ((pc - last + 6) % 12) - 6
+        while p < BASS_LOW:
+            p += 12
+        while p > BASS_LOW + 23:
+            p -= 12
+        out.append(p)
+        last = p
+    return out
+
+
 def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]], style: Style,
-            count_in: bool = True, seed: int = 0, humanize: int = 6) -> list[Note]:
+            count_in: bool = True, seed: int = 0, humanize: int = 6,
+            bass_lines: list[list[int | None] | None] | None = None) -> list[Note]:
     """chords[k][i] is the chord of beat group i in bar k (None = no chord).
 
     bars[k] = (grid beat where bar k starts, its beat groups). A bar with the same
     chord in every group is a one-chord bar; otherwise bass and keys change with the groups.
+    bass_lines[k], when given, is a written bass line for bar k (one pitch class per beat, None =
+    hold the note before); it replaces the style's bass in that bar.
     """
     rng = np.random.default_rng(seed)
     notes: list[Note] = []
     prev_voicing = None
     was_silent = True
+    last_bass = None
 
     def vel(v):
         return int(np.clip(v + rng.integers(-humanize, humanize + 1), 1, 127))
@@ -119,9 +141,20 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
     def add(track, pitch, b0, pos, length, v):
         notes.append(Note(track, pitch, b0 + pos, b0 + pos + length, vel(v)))
 
-    for gcs, (b0, grouping) in zip(chords, bars):
+    for k_bar, (gcs, (b0, grouping)) in enumerate(zip(chords, bars)):
         n = sum(grouping)
         starts = group_starts(grouping)
+        line = bass_lines[k_bar] if bass_lines and k_bar < len(bass_lines) else None
+        if line is not None:
+            pitches = bass_line_pitches(line, last_bass)
+            for beat, p in enumerate(pitches):
+                if p is None:
+                    continue
+                hold = 1
+                while beat + hold < n and pitches[beat + hold] is None:
+                    hold += 1
+                add("bass", p, b0, beat, hold - 0.15, 100 if beat == 0 else (92 if beat in starts else 84))
+                last_bass = p
         if all(c is None for c in gcs):
             if count_in and style.drums != "none":
                 for k in range(n):
@@ -140,17 +173,22 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
                 run += grouping[j]
                 j += 1
 
-            # Bass
+            # Bass (unless the bar has a written bass line)
             root = bass_pitch(ch.bass_pc)
             fifth = root + (6 if ch.quality in ("dim", "dim7", "m7b5") else 7)
-            if style.bass == "root-fifth":
+            if line is not None:
+                pass
+            elif style.bass == "root-fifth":
                 pitch = root if (changed or i % 2 == 0) else fifth
                 add("bass", pitch, b0, s, g - 0.3, 100 if i == 0 else 90)
+                last_bass = pitch
             elif style.bass == "whole" and changed:
                 add("bass", root, b0, s, run - 0.2, 95)
+                last_bass = root
             elif style.bass == "eighths":
                 for k in range(2 * g):
                     add("bass", root, b0, s + k / 2, 0.45, 100 if k == 0 else 76)
+                last_bass = root
 
             # Keys
             if changed:

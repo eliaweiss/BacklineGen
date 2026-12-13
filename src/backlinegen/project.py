@@ -22,7 +22,8 @@ import numpy as np
 from .arrange import STYLES, arrange, bar_groups
 from .audio import decode, download, fingerprint, is_url, to_wav
 from .beats import fill_grid, track_beats
-from .chords import bar_cell, change_times, parse_cell, per_span, read_csv, recognize, write_csv
+from .chords import (bar_cell, change_times, parse_bass_line, parse_cell, per_span, read_csv, recognize,
+                     write_csv)
 from .meter import (DEFAULT_GROUPING, beat_accents, detect_beats_per_bar, find_downbeat, meter_name,
                     parse_meter)
 from .midi import build_midi, grid_time, note_on_times, single_track
@@ -327,6 +328,20 @@ class Project:
         self._write_aux(rows)
         return [rows[int(b) - 1] for b in edits]
 
+    def set_bass(self, edits: dict) -> list[dict]:
+        """edits: {bar number: bass line}, e.g. {19: "G A B C C"} - one note per beat, '-' holds the
+        note before, "" goes back to the style's bass. Validated, saved in chords.csv, returned."""
+        lay = self.layout()
+        rows = self.chart()
+        for bar, cell in edits.items():
+            k = int(bar) - 1
+            if not 0 <= k < len(rows):
+                raise ValueError(f"bar {bar} out of range 1..{len(rows)}")
+            parse_bass_line(str(cell), lay.bars[k][1])  # validate
+            rows[k]["bass"] = " ".join(str(cell).split())
+        write_csv(self.dir / "chords.csv", rows, self.layout_key())
+        return [rows[int(b) - 1] for b in edits]
+
     def _write_aux(self, rows: list[dict]) -> None:
         (self.dir / "chart.txt").write_text(chart_text(rows, self.layout().meter))
         with open(self.dir / "bars.txt", "w") as f:  # Audacity label track
@@ -339,14 +354,15 @@ class Project:
         lay, s = self.layout(), self.settings
         rows = self.chart()
         groups_per_bar = [bar_groups(lay.grouping, length) for _, length in lay.bars]
-        chords = []
+        chords, bass_lines = [], []
         for r, groups in zip(rows, groups_per_bar):
             try:
                 chords.append(parse_cell(r["chord"], len(groups)))
+                bass_lines.append(parse_bass_line(r.get("bass"), sum(groups)))
             except ValueError as e:
                 raise ValueError(f"chords.csv bar {r['bar']}: {e}") from None
         notes = arrange(chords, [(b0, g) for (b0, _), g in zip(lay.bars, groups_per_bar)],
-                        STYLES[s.style], s.count_in, s.seed, s.humanize)
+                        STYLES[s.style], s.count_in, s.seed, s.humanize, bass_lines)
         markers, prev = [], None
         for (b0, length), r in zip(lay.bars, rows):
             label = r["chord"] if length == sum(lay.grouping) else f"{r['chord']} ({length} beats)"

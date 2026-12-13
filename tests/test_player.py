@@ -22,7 +22,9 @@ def test_build_payload_and_standalone(tmp_path):
     rows = [{"bar": 1, "start_s": "0.0", "beats": 4, "chord": "Am"}, {"bar": 2, "start_s": "1.5", "beats": 4, "chord": "Am"},
             {"bar": 3, "start_s": "2.2", "beats": 2, "chord": "D5"}]
     markers = player.bar_markers(rows, 4)
-    assert [m["label"] for m in markers] == ["Am", "", "D5"]
+    assert [m["label"] for m in markers] == ["Am", "Am", "D5"]  # every bar shows its chord
+    assert [m["change"] for m in markers] == [True, False, True]
+    assert [(m["bar"], m["beats"]) for m in markers] == [(1, 4), (2, 4), (3, 2)]  # for "bar 3, beat 1.5" in the card
     data, uri, mp3 = player.build(src, tmp_path / "cache", "song", "sub", markers, (0.5, 2.0), 0.75,
                                   ["recording", "backing"], split_lanes=True)
     assert uri.startswith("data:audio/mpeg;base64,") and mp3.exists()
@@ -36,7 +38,9 @@ def test_build_payload_and_standalone(tmp_path):
     assert json.loads(embedded)["src"] == uri
 
 
-def test_mcp_app_wiring():
+def test_mcp_app_wiring(monkeypatch):
+    import asyncio
+
     from backlinegen import server
 
     tools = {b.kwargs.get("name"): b for b in server.apps.tools()}
@@ -44,10 +48,16 @@ def test_mcp_app_wiring():
     assert tools["player_audio"].meta["ui"]["visibility"] == ["app"]
     res = server.apps.resources()[0].resource
     assert res.uri == player.PLAYER_URI and res.mime_type == "text/html;profile=mcp-app"
-    assert "ui/initialize" in res.text and "ui/notifications/tool-result" in res.text
+    assert res.meta["ui"]["permissions"] == {"clipboardWrite": {}}  # the card's Copy buttons
+    html = asyncio.run(res.read())
+    assert "ui/initialize" in html and "ui/notifications/tool-result" in html
+    # read on every request, so an edited card reaches a running server's host
+    monkeypatch.setattr(player, "player_html", lambda: "<html>edited</html>")
+    assert asyncio.run(res.read()) == "<html>edited</html>"
 
 
-def test_tab_web_server(tmp_path):
+def test_tab_web_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     import urllib.error
     import urllib.request
     import uuid
@@ -76,6 +86,39 @@ def test_tab_web_server(tmp_path):
             with pytest.raises(urllib.error.HTTPError) as e:
                 urllib.request.urlopen(bad)
             assert e.value.code == 404
+    finally:
+        webserve.shutdown()
+
+
+def test_players_survive_server_restart(tmp_path, monkeypatch):
+    """A card drawn before the host restarted the MCP server: its tab_url points at a dead port, so the card asks
+    the new process (player_tab_url), which knows the player from disk and serves it; audio and export work too."""
+    import urllib.request
+    import uuid
+
+    from backlinegen import server, webserve
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    mp3 = tmp_path / "a.mp3"
+    mp3.write_bytes(b"\xff" * 512)
+    token = uuid.uuid4().hex
+    src = {"path": tmp_path / "song.wav", "dir": tmp_path, "stem": "song", "names": ["recording", "backing"]}
+    webserve.register(token, {"title": "t", "duration": 1.0, "peaks": [[0.1]], "audio_token": token}, mp3, src)
+    webserve.shutdown()  # "restart": the old process and its port are gone, memory is empty
+    server._player_files.clear()
+    server._player_src.clear()
+    try:
+        res = server.player_tab_url(token, "#t=1.5&loop=1")
+        url = res.structured_content["url"]
+        assert url.endswith(f"/p/{token}#t=1.5&loop=1")
+        page = urllib.request.urlopen(url.split("#")[0]).read().decode()
+        assert f"/a/{token}.mp3" in page
+        assert urllib.request.urlopen(url.split("/p/")[0] + f"/a/{token}.mp3").read() == b"\xff" * 512
+        assert server._player(token) == (mp3, src)  # player_audio / player_export_mix find it again
+        with pytest.raises(Exception):
+            server.player_tab_url(uuid.uuid4().hex)  # never shown
+        with pytest.raises(Exception):
+            server.player_tab_url(token, "#x=<script>")
     finally:
         webserve.shutdown()
 

@@ -56,26 +56,27 @@ If the tools are missing, the same engine is available as a CLI: `backlinegen so
      (below -30 LUFS), noisy, or very long. Then `preprocess_audio` (e.g. `normalize="loudness"`,
      `highpass_hz=70` for rumble, `denoise=true` for hiss/hum, `start_s`/`duration_s` to work on a
      section) with `project_dir=` to use the result.
-   - **Noise reduction from a sample** (when the user asks to remove hiss/noise, or it is clearly
-     audible): `find_noise_sample(audio)` lists the quietest stretches, e.g. before the first note
-     or after the last one has died away. Take the first candidate whose verdict is "good noise
-     sample" and pass its `sample_start_s`/`sample_duration_s` as
-     `preprocess_audio(audio, noise_start_s=..., noise_duration_s=..., project_dir=...)`. The times
-     are in that input file's own timeline. The denoiser learns that noise spectrum and removes it
-     from the whole file (timing is unchanged). Strength `denoise_db`: default 12, 20-30 for heavy
-     hiss; higher sounds watery. If no candidate is plain noise (ringing notes, hum, playing), say so
-     and use the plain `denoise=true` instead: a sample with music in it removes part of the music.
-     When it matters, let the user confirm the stretch is only hiss with `audio_player(audio,
-     start_s, end_s)`, and let them compare before/after.
-   - **AI noise reduction** (`denoise_music`): when the noise changes over time (traffic, fans,
-     crowd, crackle), when there is no noise-only stretch, or when the FFmpeg denoiser leaves too
-     much or sounds watery. Start with `strength="normal"`; use `"aggressive"` for heavy hiss. It is
-     slow (a 4-min song takes ~6 min, cached afterwards, first use downloads ~0.9 GB), so say so
-     before running it on a long file, or try a 30 s section first (`preprocess_audio(start_s,
-     duration_s)` -> `denoise_music` on that file). Then let the user listen to the clean file and to
-     the `_noise` file: notes in the noise file mean music was removed -> go back to `normal` or the
-     FFmpeg denoiser. If audio-separator is missing, the error gives the one install command; pass it
-     on to the user rather than running it unasked.
+   - **Noise removal** (when the user asks to remove hiss/noise, or it is clearly audible). Decide
+     in this order:
+     1. `find_noise_sample(audio)`. If a candidate's verdict is "good noise sample" and the noise
+        is steady (hiss, hum), use it: `preprocess_audio(audio, noise_start_s=sample_start_s,
+        noise_duration_s=sample_duration_s, project_dir=...)` (times in that file's own
+        timeline). The FFmpeg denoiser learns that noise and removes it from the whole file in
+        seconds. `denoise_db`: default 12, 20-30 for heavy hiss; higher sounds watery.
+     2. Otherwise - no noise-only stretch (common: notes ring into every pause), noise that changes
+        (traffic, fans, crowd, crackle), or step 1 left too much or sounds watery - use the AI
+        denoiser `denoise_music(audio, strength="normal", project_dir=...)`. It is trained on music
+        and needs no sample. Never use a candidate that is not "good noise sample" as a sample: it
+        would remove part of the music. `"aggressive"` for heavy hiss.
+     3. `denoise_music` is slow: ~1.5x the audio length on an Apple M2 (a 4-min song ~6 min; more
+        when the machine is short of memory), cached afterwards; the first use downloads ~0.9 GB.
+        Files up to about a minute: just run it. Longer: tell the user the time first, or try a
+        30 s section (`preprocess_audio(start_s, duration_s)` -> `denoise_music` on that file).
+        Plain `preprocess_audio(denoise=true)` is the quick, gentler fallback.
+     4. Let the user listen to the clean file and to the `_noise` file it writes next to it (or
+        to the stretch used as a sample, with `audio_player(audio, start_s, end_s)`): notes in the
+        noise mean music was removed -> less strength. If audio-separator is missing, the error
+        gives the one install command; pass it on rather than running it unasked.
    - `denoise_speech` only for spoken voice (a voice memo, a spoken intro, an interview); it
      removes instruments, so never use it on the recording to back.
 3. `analyze` with the meter if known (`meter="auto"` otherwise).

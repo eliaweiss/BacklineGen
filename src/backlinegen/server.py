@@ -16,6 +16,7 @@ import numpy as np
 from mcp.server.apps import Apps, client_supports_apps
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.resources import Resource
 from mcp_types import CallToolResult, TextContent
 
 from .arrange import STYLES
@@ -32,6 +33,7 @@ the full review guide."""
 _projects: dict[str, Project] = {}
 _player_files: dict[str, "pathlib.Path"] = {}  # audio_token -> compressed audio, for player_audio
 _player_src: dict[str, dict] = {}  # audio_token -> original file + where exports go (for player_export_mix)
+# Both are also kept on disk by webserve (players from before a server restart): see _player().
 apps = Apps()
 
 
@@ -117,11 +119,10 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
     _player_src[token] = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"),
                           "names": data.get("lane_labels") or []}
     data["audio_token"] = token
-    try:  # local page for "Open in tab" (the card asks the host to open it)
+    try:  # local page for "Open in tab" (the card asks the server for its current URL, then the host opens it)
         from . import webserve
 
-        data["tab_url"] = webserve.register(token, data, mp3)
-        webserve.set_export_handler(_tab_export)
+        data["tab_url"] = webserve.register(token, data, mp3, _player_src[token])
     except OSError as e:
         _log(f"player tab page not available: {e}")
     html_dir.mkdir(parents=True, exist_ok=True)
@@ -151,12 +152,42 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
 def player_audio(token: str) -> CallToolResult:
     import base64
 
-    path = _player_files.get(token)
+    path = _player(token)[0]
     if path is None or not path.exists():
         raise ValueError("unknown or expired audio token")
     uri = "data:audio/mpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
     return CallToolResult(content=[TextContent(type="text", text="audio data delivered")],
                           structured_content={"ok": True}, meta={"backlinegen/audio": uri})
+
+
+def _player(token: str) -> tuple["pathlib.Path | None", "dict | None"]:
+    """(compressed audio, export source) of a card, also one drawn before this server process started."""
+    if token in _player_files:
+        return _player_files[token], _player_src.get(token)
+    from . import webserve
+
+    hit = webserve.lookup(token)
+    if hit is None:
+        return None, None
+    _player_files[token], _player_src[token] = hit[1], hit[2] or None
+    return hit[1], _player_src[token]
+
+
+@apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_tab_url",
+           description="Current browser-tab URL of a player card (called by the card itself; not for the model).")
+@_wrap
+def player_tab_url(token: str, fragment: str = "") -> CallToolResult:
+    import re
+
+    from . import webserve
+
+    if fragment and not re.fullmatch(r"#[A-Za-z0-9=&.,_-]*", fragment):
+        raise ValueError("bad fragment")
+    url = webserve.url_for(token)
+    if url is None:
+        raise ValueError("unknown or expired player (show the player again)")
+    return CallToolResult(content=[TextContent(type="text", text=url + fragment)],
+                          structured_content={"url": url + fragment})
 
 
 @apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_open_tab",
@@ -205,13 +236,22 @@ def _tab_export(token, lanes, start_s, end_s, fmt) -> dict:
     return {**res.structured_content, "text": res.content[0].text}
 
 
+def _set_tab_export() -> None:
+    from . import webserve
+
+    webserve.set_export_handler(_tab_export)
+
+
+_set_tab_export()
+
+
 @apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_export_mix",
            description="Export the card's current mixer settings as an audio file (called by the card itself).")
 @_wrap
 def player_export_mix(token: str, lanes: list[dict], start_s: float | None = None, end_s: float | None = None,
                       format: str = "wav") -> CallToolResult:
-    src = _player_src.get(token)
-    if src is None:
+    src = _player(token)[1]
+    if not src:
         raise ValueError("unknown or expired player (show the player again)")
     return _export(src["path"], src["dir"], src["stem"], src["names"], lanes, start_s, end_s, format)
 
@@ -222,8 +262,20 @@ def _player_resource_html() -> str:
     return player_html()
 
 
-apps.add_html_resource(PLAYER_URI, _player_resource_html(), name="BacklineGen audio player",
-                       description="Waveform player with section looping and speed control", prefers_border=False)
+class _PlayerResource(Resource):
+    """The card HTML, read from ui/player.html on every request (not once at start-up), so an edited
+    card shows up in a host without restarting the server."""
+
+    async def read(self) -> str:
+        return _player_resource_html()
+
+
+apps.add_resource(_PlayerResource(
+    uri=PLAYER_URI, name="BacklineGen audio player",
+    description="Waveform player with section looping and speed control",
+    # clipboardWrite: the card's Copy buttons (position, links) use navigator.clipboard
+    meta={"ui": {"prefersBorder": False, "permissions": {"clipboardWrite": {}}}},
+))
 mcp = MCPServer(name="backlinegen", instructions=INSTRUCTIONS, extensions=[apps])
 
 
@@ -295,7 +347,7 @@ def chart(project_dir: str, first_bar: int = 1, last_bar: int = 0) -> str:
     lines = [f"meter {p.layout().meter}; a cell like 'Dm F' = one chord per beat group",
              "bar | start_s | beats | chord | detected | coverage | note"]
     lines += [f"{r['bar']} | {float(r['start_s']):.2f} | {r['beats']} | {r['chord']} | {r['detected']} | "
-              f"{r['coverage']} | {r['note']}" for r in rows]
+              f"{r['coverage']} | {r['note']}" + (f" | bass: {r['bass']}" if r.get("bass") else "") for r in rows]
     return "\n".join(lines)
 
 
@@ -378,6 +430,17 @@ def set_chords(project_dir: str, edits: dict[str, str]) -> str:
     p = _open(project_dir)
     rows = p.set_chords(edits)
     return "updated: " + ", ".join(f"bar {r['bar']} = {r['chord']}" for r in rows)
+
+
+@tool
+def set_bass(project_dir: str, edits: dict[str, str]) -> str:
+    """Write the bass line of bars, one note per beat: {"19": "G A B C C"} (a walk-up from G to C in
+    3+2). '-' holds the note before ("G - - C -"); "" goes back to the style's bass. Each note is played
+    in the octave nearest the one before, so steps walk up or down. Chords and keys are not changed.
+    Kept until the timing changes (like chord edits). Then render."""
+    p = _open(project_dir)
+    rows = p.set_bass(edits)
+    return "updated: " + ", ".join(f"bar {r['bar']} bass = {r.get('bass') or '(style)'}" for r in rows)
 
 
 @tool
@@ -561,7 +624,8 @@ def _denoise_report(res: dict, src: "pathlib.Path", project_dir: str | None, lab
     if res.get("noise"):
         lines.append(f"removed noise: {res['noise']}  (RMS {rms(res['noise']):.1f} dBFS) - listen to it: notes or "
                      "words in it mean the model took some of the wanted sound")
-    lines.append("Timing and length are unchanged, so a backing made from the original still lines up.")
+    lines.append("Timing and length are unchanged" + (", so a backing made from the original still lines up."
+                                                      if label.startswith("music") else "."))
     if project_dir:
         _open(project_dir).set_source(res["output"], f"{label} of {src.name}")
         lines.append(f"project {project_dir} now uses {pathlib.Path(res['output']).name} (detection re-runs on next call)")

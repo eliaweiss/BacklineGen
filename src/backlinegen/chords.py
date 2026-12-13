@@ -233,7 +233,28 @@ def parse_cell(cell: str, n_groups: int) -> list[Chord | None]:
     return [parse_name(x) for x in parts]
 
 
-CSV_FIELDS = ["bar", "start_s", "beats", "chord", "detected", "coverage", "note"]
+CSV_FIELDS = ["bar", "start_s", "beats", "chord", "bass", "detected", "coverage", "note"]
+
+
+def parse_bass_line(cell: str | None, n_beats: int) -> list[int | None] | None:
+    """Bass-line cell -> one pitch class per beat, or None (no line: the style plays the bass).
+    'G A B C C' = one note per beat; '-' holds the note before it, e.g. 'G - - C -'."""
+    parts = (cell or "").split()
+    if not parts:
+        return None
+    if len(parts) != n_beats:
+        raise ValueError(f"bass line {cell!r}: give {n_beats} notes, one per beat ('-' holds the previous note)")
+    if parts[0] == "-":
+        raise ValueError(f"bass line {cell!r}: the first beat needs a note")
+    out = []
+    for x in parts:
+        if x == "-":
+            out.append(None)
+        elif x in PC:
+            out.append(PC[x])
+        else:
+            raise ValueError(f"bass line {cell!r}: can't read note {x!r}; use C, C#, Db, ... B or '-'")
+    return out
 
 
 def write_csv(path: pathlib.Path, rows: list[dict], key: str) -> None:

@@ -58,7 +58,8 @@ DFN_SR = 48000
 
 
 def _codec(path: pathlib.Path) -> list[str]:
-    return {".wav": ["-c:a", "pcm_s24le"], ".flac": ["-c:a", "flac"], ".mp3": ["-c:a", "libmp3lame", "-b:a", "320k"]
+    # WAV as 32-bit float: decoded mp3s often peak above 0 dBFS (up to +4 dB); float keeps them unclipped.
+    return {".wav": ["-c:a", "pcm_f32le"], ".flac": ["-c:a", "flac"], ".mp3": ["-c:a", "libmp3lame", "-b:a", "320k"]
             }.get(path.suffix.lower(), [])
 
 
@@ -69,7 +70,7 @@ def _ffmpeg(*args: str) -> None:
         raise RuntimeError(f"ffmpeg failed: {res.stderr.strip()[-500:]}")
 
 
-def _finish(tmp: pathlib.Path, dst: pathlib.Path, sr: int, channels: int, samples: int) -> None:
+def _finish(tmp: pathlib.Path, dst: pathlib.Path, sr: int, channels: int, samples: int, gain: float = 1.0) -> None:
     """tmp -> dst at the input's sample rate, channel count and exact length (pads or cuts the end).
     Stereo -> mono is the plain average (ffmpeg's -ac 1 would apply a -3 dB pan law)."""
     import soundfile as sf
@@ -77,7 +78,8 @@ def _finish(tmp: pathlib.Path, dst: pathlib.Path, sr: int, channels: int, sample
     dst.parent.mkdir(parents=True, exist_ok=True)
     have = sf.info(str(tmp)).channels
     mix = ["pan=mono|c0=0.5*c0+0.5*c1"] if channels == 1 and have == 2 else []
-    _ffmpeg("-i", str(tmp), "-vn", "-af", ",".join([*mix, f"aresample={sr}", f"apad=whole_len={samples}",
+    vol = [f"volume={gain:.9f}"] if abs(gain - 1) > 1e-9 else []
+    _ffmpeg("-i", str(tmp), "-vn", "-af", ",".join([*mix, *vol, f"aresample={sr}", f"apad=whole_len={samples}",
                                                     f"atrim=end_sample={samples}"]),
             "-ac", str(1 if mix else min(channels, have)), *_codec(dst), str(dst))
 
@@ -168,23 +170,66 @@ def denoise_music(src: str | pathlib.Path, dst: str | pathlib.Path, strength: st
         wav = tmp / "input.wav"  # plain name and format: no surprises with spaces, brackets or codecs
         to_stereo = "pan=stereo|c0=c0|c1=c0" if ch == 1 else "aformat=channel_layouts=stereo"  # mono: copy, no -3 dB
         _ffmpeg("-i", str(src), "-vn", "-af", f"{to_stereo},aresample=44100", "-c:a", "pcm_f32le", str(wav))
-        res = subprocess.run([exe, str(wav), "-m", model, "--model_file_dir", str(models), "--output_dir",
-                              str(tmp / "out"), "--output_format", "WAV", "--normalization", "1.0",
-                              "--log_level", "warning"], capture_output=True, text=True)
+        # audio-separator scales input peaking above 1.0 down and never restores the level (and writes 16-bit):
+        # do that scaling here, so its factor is known, and undo it on the outputs.
+        scale = _headroom(wav)
+        code, err = _run_with_progress([exe, str(wav), "-m", model, "--model_file_dir", str(models),
+                                        "--output_dir", str(tmp / "out"), "--output_format", "WAV",
+                                        "--normalization", "1.0", "--log_level", "warning"], log)
         outs = {p.name.split("_(")[1].split(")")[0]: p for p in (tmp / "out").glob("input_(*)*.wav")} \
             if (tmp / "out").exists() else {}
-        if res.returncode != 0 or "dry" not in outs:
-            err = (res.stderr or res.stdout).strip().splitlines()
+        if code != 0 or "dry" not in outs:
+            err = [ln for ln in err.replace("\r", "\n").splitlines() if ln.strip() and "it/s]" not in ln
+                   and "s/it]" not in ln and "iB/s]" not in ln]
             hint = ("\n" + SEPARATOR_HINT) if any("ModuleNotFoundError" in ln for ln in err) else ""
             raise RuntimeError("audio-separator failed: " + " | ".join(err[-4:]) + hint)
-        _finish(outs["dry"], dst, sr, ch, n)
+        _finish(outs["dry"], dst, sr, ch, n, 1 / scale)
         if "other" in outs:
-            _finish(outs["other"], noise, sr, ch, n)
+            _finish(outs["other"], noise, sr, ch, n, 1 / scale)
     files = [noise] if noise.exists() else []
     _cache_put(dst, key, files)
     log(f"  done in {time.perf_counter() - t:.0f}s -> {dst}")
     return {"output": str(dst), "noise": str(noise) if files else None, "model": model, "cached": False,
             "seconds": round(time.perf_counter() - t, 1)}
+
+
+def _headroom(wav: pathlib.Path, peak: float = 0.95) -> float:
+    """Scales a float WAV in place so its peak is at most `peak`; returns the factor applied (<= 1)."""
+    import numpy as np
+    import soundfile as sf
+
+    x, sr = sf.read(wav, dtype="float32", always_2d=True)
+    top = float(np.abs(x).max()) if x.size else 0.0
+    if top <= peak:
+        return 1.0
+    scale = peak / top
+    sf.write(wav, x * scale, sr, subtype="FLOAT")
+    return scale
+
+
+def _run_with_progress(cmd: list[str], log, every_s: float = 30.0) -> tuple[int, str]:
+    """Runs cmd, logging its tqdm progress ("12/90 ...") at most every every_s seconds.
+    Returns (exit code, stderr + stdout)."""
+    import re
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    buf, last, t0 = bytearray(), 0.0, time.perf_counter()
+    while True:
+        chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+        if not chunk:
+            break
+        buf += chunk
+        now = time.perf_counter()
+        if now - last >= every_s:
+            m = re.findall(rb"(\d+)%\|[^|]*\|\s*([\d.]+[kMG]?)/([\d.]+[kMG]?)", bytes(buf[-400:]))
+            if m:
+                pct, done, total = (x.decode() for x in m[-1])
+                what = "downloading model" if total[-1:] in "kMG" else "denoising"
+                log(f"  {what}: {pct}% ({done}/{total}, {now - t0:.0f}s)")
+                last = now
+        if len(buf) > 200_000:
+            del buf[:-50_000]
+    return proc.wait(), buf.decode(errors="replace")
 
 
 # ── speech: DeepFilterNet 3 (deep-filter binary) ──────────────────────────────

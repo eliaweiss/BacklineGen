@@ -85,11 +85,18 @@ def write_standalone(data: dict, uri: str, out: pathlib.Path) -> pathlib.Path:
 
 
 def bar_markers(rows: list[dict], meter_beats: int) -> list[dict]:
-    """Bar lines from a chord chart: label = the chord where it changes (no bar numbers)."""
+    """Bar lines from a chord chart: every bar carries its chord as label ("" for N; no bar numbers
+    drawn). change = the chord differs from the bar before (drawn brighter than a repeat).
+    bar / beats let the card report a position as "bar 12, beat 3.5"."""
     out, prev = [], None
-    for r in rows:
+    for k, r in enumerate(rows):
         chord = r["chord"]
-        label = chord if chord != prev and chord != "N" else ""
-        out.append({"t": round(float(r["start_s"]), 3), "label": label})
+        m = {"t": round(float(r["start_s"]), 3), "label": "" if chord == "N" else chord,
+             "change": chord != prev and chord != "N", "bar": int(r.get("bar") or k + 1)}
+        try:
+            m["beats"] = int(r.get("beats") or meter_beats)
+        except (TypeError, ValueError):
+            m["beats"] = int(meter_beats)
+        out.append(m)
         prev = chord
     return out

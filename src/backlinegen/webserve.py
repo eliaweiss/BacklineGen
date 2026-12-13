@@ -1,7 +1,8 @@
 """Tiny local web server for "open the player in a browser tab".
 
-Started lazily inside the MCP server process, bound to 127.0.0.1 on a free port (or
-$BACKLINEGEN_PLAYER_PORT). It serves only registered players, under unguessable tokens:
+Started lazily inside the MCP server process, bound to 127.0.0.1 on a fixed port
+($BACKLINEGEN_PLAYER_PORT, default 47613; a free port when that one is taken). It serves only
+registered players, under unguessable tokens:
 
   GET /p/<token>        the player page (ui/player.html with its data; audio streamed, not embedded)
   GET /a/<token>.mp3    the compressed audio, with HTTP Range support (needed for seeking)
@@ -9,8 +10,10 @@ $BACKLINEGEN_PLAYER_PORT). It serves only registered players, under unguessable 
   POST /x/<token>       export the mix from a tab page (JSON body: lanes, start_s, end_s, format);
                         same-origin only
 
-It never writes to stdout (stdout is the MCP stdio channel). The pages live as long as the
-MCP server process; the standalone HTML files on disk stay usable afterwards.
+It never writes to stdout (stdout is the MCP stdio channel). Each player is also saved under
+~/.cache/backlinegen/player/tabs/<token>.json, so a restarted (or another) MCP server process
+still knows the players earlier cards were drawn for: their "Open in tab" button, audio and mix
+export keep working after the host restarts the server. Entries older than 30 days are dropped.
 """
 
 import json
@@ -18,11 +21,14 @@ import os
 import pathlib
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .player import DATA_PLACEHOLDER, player_html
 
-_players: dict[str, tuple[dict, pathlib.Path]] = {}
+DEFAULT_PORT = 47613
+KEEP_DAYS = 30
+_players: dict[str, tuple[dict, pathlib.Path, dict]] = {}  # token -> (page data, mp3, export source)
 _files: dict[str, pathlib.Path] = {}
 _export_handler = None  # set by the MCP server: fn(token, lanes, start_s, end_s, fmt) -> dict
 _TYPES = {".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".mid": "audio/midi"}
@@ -40,11 +46,11 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         m = re.match(r"^/p/([0-9a-f]{32})$", path)
-        if m and m.group(1) in _players:
+        if m and lookup(m.group(1)):
             return self._page(m.group(1))
         m = re.match(r"^/a/([0-9a-f]{32})\.mp3$", path)
-        if m and m.group(1) in _players:
-            return self._audio(_players[m.group(1)][1])
+        if m and lookup(m.group(1)):
+            return self._audio(lookup(m.group(1))[1])
         m = re.match(r"^/f/([0-9a-f]{32})/[^/]+$", path)
         if m and m.group(1) in _files:
             f = _files[m.group(1)]
@@ -53,7 +59,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         m = re.match(r"^/x/([0-9a-f]{32})$", self.path)
-        if not (m and m.group(1) in _players and _export_handler):
+        if not (m and lookup(m.group(1)) and _export_handler):
             return self.send_error(404)
         host = f"http://{self.headers.get('Host', '')}"
         if self.headers.get("Origin") not in (None, host):  # only the player page itself
@@ -74,7 +80,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _page(self, token: str) -> None:
-        data, _ = _players[token]
+        data = lookup(token)[0]
         payload = json.dumps({**data, "src": f"/a/{token}.mp3", "tab": True}).replace("</", "<\\/")
         body = player_html().replace(DATA_PLACEHOLDER, payload, 1).encode("utf-8")
         self.send_response(200)
@@ -125,23 +131,79 @@ class _Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
 
+def _bind() -> ThreadingHTTPServer:
+    env = os.environ.get("BACKLINEGEN_PLAYER_PORT")
+    port = int(env) if env else DEFAULT_PORT
+    try:
+        return ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+    except OSError:
+        if env or port == 0:  # a port the user chose: say so
+            raise
+        return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)  # e.g. another host's server has it
+
+
 def _ensure_server() -> ThreadingHTTPServer:
     global _server
     with _lock:
         if _server is None:
-            port = int(os.environ.get("BACKLINEGEN_PLAYER_PORT", "0"))
-            _server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+            _server = _bind()
             _server.daemon_threads = True
             threading.Thread(target=_server.serve_forever, name="backlinegen-player-http", daemon=True).start()
         return _server
 
 
-def register(token: str, data: dict, audio: pathlib.Path) -> str:
-    """Makes a player available at a local URL and returns it."""
+def _store() -> pathlib.Path:
+    from .render import cache_dir
+
+    return cache_dir() / "player" / "tabs"
+
+
+def _save(token: str, data: dict, audio: pathlib.Path, src: dict) -> None:
+    try:
+        d = _store()
+        d.mkdir(parents=True, exist_ok=True)
+        old = time.time() - KEEP_DAYS * 86400
+        for f in d.glob("*.json"):
+            try:
+                if f.stat().st_mtime < old:
+                    f.unlink()
+            except OSError:
+                pass
+        tmp = d / f".{token}.tmp"
+        tmp.write_text(json.dumps({"data": data, "audio": str(audio),
+                                   "src": {k: str(v) if isinstance(v, pathlib.Path) else v for k, v in src.items()}}))
+        tmp.replace(d / f"{token}.json")
+    except OSError:  # the player still works in this process
+        pass
+
+
+def lookup(token: str) -> tuple[dict, pathlib.Path, dict] | None:
+    """(page data, compressed audio, export source) of a player shown by this or an earlier server process."""
+    if not _TOKEN.match(token or ""):
+        return None
+    hit = _players.get(token)
+    if hit is None:
+        try:
+            raw = json.loads((_store() / f"{token}.json").read_text())
+            src = dict(raw.get("src") or {})
+            for k in ("path", "dir"):
+                if src.get(k):
+                    src[k] = pathlib.Path(src[k])
+            hit = _players[token] = (raw["data"], pathlib.Path(raw["audio"]), src)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return hit
+
+
+def register(token: str, data: dict, audio: pathlib.Path, src: dict | None = None) -> str:
+    """Makes a player available at a local URL (also to later server processes) and returns it.
+    src = where a mix export reads from and writes to (path, dir, stem, names)."""
     if not _TOKEN.match(token):
         raise ValueError("bad token")
     srv = _ensure_server()
-    _players[token] = ({k: v for k, v in data.items() if k not in ("audio_token", "tab_url")}, pathlib.Path(audio))
+    page = {k: v for k, v in data.items() if k not in ("audio_token", "tab_url")}
+    _players[token] = (page, pathlib.Path(audio), dict(src or {}))
+    _save(token, page, pathlib.Path(audio), dict(src or {}))
     return f"http://127.0.0.1:{srv.server_address[1]}/p/{token}"
 
 
@@ -162,9 +224,12 @@ def register_file(path: pathlib.Path) -> str:
 
 
 def url_for(token: str) -> str | None:
-    if token not in _players or _server is None:
+    """The tab URL of a player on this process's web server (started if needed), or None if unknown.
+    Works for players shown before a server restart: the URL a card got then may point at a dead port."""
+    if lookup(token) is None:
         return None
-    return f"http://127.0.0.1:{_server.server_address[1]}/p/{token}"
+    srv = _ensure_server()
+    return f"http://127.0.0.1:{srv.server_address[1]}/p/{token}"
 
 
 def shutdown() -> None:
