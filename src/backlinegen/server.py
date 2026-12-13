@@ -37,10 +37,60 @@ _player_src: dict[str, dict] = {}  # audio_token -> original file + where export
 apps = Apps()
 
 
+# ── dev auto-reload: code edits take effect on the next tool call, no server restart ─────────
+# Modules in dependency order (a module after the ones it imports). server.py itself is not reloaded:
+# changing a tool's signature or adding a tool still needs a restart (and a new client session).
+_RELOAD_ORDER = ["audio", "chords", "arrange", "midi", "meter", "beats", "render", "preprocess", "freq",
+                 "separate", "denoise", "mixexport", "player", "project", "diagnose"]
+# not webserve: it holds the running local web server and its registered players (open tabs).
+_PKG_DIR = pathlib.Path(__file__).parent
+_mtimes: dict[str, float] = {}
+
+
+def _snapshot() -> dict[str, float]:
+    out = {}
+    for name in _RELOAD_ORDER:
+        f = _PKG_DIR / f"{name}.py"
+        if f.exists():
+            out[name] = f.stat().st_mtime
+    return out
+
+
+def _maybe_reload() -> None:
+    """Reload the package's modules when any of their files changed since the last check."""
+    global _mtimes, STYLES, parse_harte, Project, chart_text
+    now = _snapshot()
+    if not _mtimes:
+        _mtimes = now
+        return
+    if now == _mtimes:
+        return
+    import importlib
+
+    changed = [n for n in now if now[n] != _mtimes.get(n)]
+    _mtimes = now
+    try:
+        for name in _RELOAD_ORDER:
+            mod = sys.modules.get(f"{__package__}.{name}")
+            if mod is not None:
+                importlib.reload(mod)
+    except Exception as e:  # a syntax error in an edit: keep serving, say why
+        _mtimes = {}
+        print(f"[backlinegen] reload failed ({', '.join(changed)}): {e}", file=sys.stderr, flush=True)
+        raise ToolError(f"code reload failed after editing {', '.join(changed)}: {type(e).__name__}: {e}") from e
+    from . import arrange, chords, project
+
+    STYLES, parse_harte = arrange.STYLES, chords.parse_harte
+    Project, chart_text = project.Project, project.chart_text
+    _projects.clear()  # open projects hold the old Project class
+    print(f"[backlinegen] reloaded code ({', '.join(changed)} changed)", file=sys.stderr, flush=True)
+
+
 def _wrap(fn):
     """Input mistakes come back as readable tool errors (not a generic failure)."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        _maybe_reload()
         try:
             return fn(*args, **kwargs)
         except ToolError:

@@ -102,9 +102,11 @@ def keys_voicing(ch: Chord, prev: list[int] | None) -> list[int]:
 
 
 def bass_line_pitches(pcs: list[int | None], prev: int | None) -> list[int | None]:
-    """Pitch classes of a written bass line -> MIDI pitches, each note the octave nearest the one before
-    (so 'G A B C' walks up by step), kept in E1..D#3. None (= hold) stays None."""
-    out, last = [], prev
+    """Pitch classes of a written bass line -> MIDI pitches. The first note sits in the usual bass range
+    (E1..D#2, like the style's roots); each later note takes the octave nearest the one before (so
+    'G A B C' walks up by step), kept in E1..D#3. None (= hold) stays None. `prev` is unused: starting
+    from the note before let the octave drift from bar to bar."""
+    out, last = [], None
     for pc in pcs:
         if pc is None:
             out.append(None)

@@ -108,3 +108,25 @@ def test_backing_tuning_pitch_bend(tmp_path):
     mid = build_midi(notes, grid, [(b, 4) for b in range(0, 16, 4)], [], tuning_cents=10)
     bends = {m.channel: m.pitch for t in mid.tracks for m in t if m.type == "pitchwheel"}
     assert bends == {0: 410, 1: 410}  # bass + keys, not drums (channel 9)
+
+
+def test_bass_line_walk_up():
+    from backlinegen.arrange import bass_line_pitches
+    from backlinegen.chords import parse_bass_line
+
+    line = parse_bass_line("G A B C C", 5)
+    assert line == [7, 9, 11, 0, 0]
+    assert parse_bass_line("", 5) is None and parse_bass_line(None, 5) is None
+    assert parse_bass_line("G - - C -", 5) == [7, None, None, 0, None]
+    for bad in ("G A B C", "- A B C C", "G A H C C"):
+        with pytest.raises(ValueError):
+            parse_bass_line(bad, 5)
+    assert bass_line_pitches(line, None) == [31, 33, 35, 36, 36]   # steps up, no octave jump to C
+    assert bass_line_pitches(line, 45) == [31, 33, 35, 36, 36]     # same octave after a high note
+    chords = [[Chord(7, ""), Chord(0, "")]] * 2
+    notes = arrange(chords, [(0, [3, 2]), (5, [3, 2])], STYLES["basic"], humanize=0,
+                    bass_lines=[parse_bass_line("G A B C C", 5), parse_bass_line("G - - C -", 5)])
+    bass = sorted((n.start, n.pitch, round(n.end - n.start, 2)) for n in notes if n.track == "bass")
+    assert [(s, p) for s, p, _ in bass] == [(0, 31), (1, 33), (2, 35), (3, 36), (4, 36), (5, 31), (8, 36)]
+    assert bass[5][2] == 2.85 and bass[6][2] == 1.85  # '-' holds the note
+    assert any(n.track == "keys" for n in notes)       # keys still follow the chords
