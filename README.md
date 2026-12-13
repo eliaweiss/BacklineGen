@@ -28,7 +28,7 @@ my_song_backline/
 
 ## Install
 
-Requirements: Python 3.10+, [ffmpeg](https://ffmpeg.org) and [FluidSynth](https://www.fluidsynth.org) (for audio rendering).
+Requirements: Python 3.10+, [ffmpeg](https://ffmpeg.org) (decoding, preprocessing), [FluidSynth](https://www.fluidsynth.org) (audio rendering) and clang (builds the native frequency analyser on first use; macOS: `xcode-select --install`).
 
 ```bash
 # macOS
@@ -93,6 +93,43 @@ audio are regenerated (a few seconds). `--reanalyze` starts over from detection.
 recording's bars. Bar 1 of the MIDI is a short pickup (the time before the first beat), so
 song bar 1 = DAW bar 2. Each chord change has a marker.
 
+## Use with Claude Code (MCP + skill)
+
+BacklineGen ships an MCP server and a Claude Code skill, so an agent can run the analysis, **review
+it, fix it and render** in a loop: the models do the listening, the agent does the reasoning
+(meter, downbeat, drift, odd bars, chord misreads), and you confirm by ear.
+
+```bash
+# 1. register the MCP server (user scope = available in every project)
+claude mcp add backlinegen --scope user -- "$PWD/.venv/bin/backlinegen-mcp"
+# 2. install the skill (the review guide the agent follows)
+mkdir -p ~/.claude/skills && ln -s "$PWD/skills/backlinegen" ~/.claude/skills/backlinegen
+```
+
+Inside this repo, `.mcp.json` registers the server for the project automatically.
+Then ask Claude Code e.g. *"make a backing track for ~/Music/song.mp3, it's in 3+2"*.
+
+Tools:
+
+| Group | Tools |
+|---|---|
+| Backing track | `analyze`, `diagnose`, `chart`, `chord_timeline`, `beats`, `set_timing` (meter, phase, chord rate, `resync`, downbeat `anchors`), `set_chords`, `render`, `project_info` |
+| Stem separation (Demucs) | `separate_stems` (all stems or one stem + the rest; can feed a stem into a project), `set_source` |
+| Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise, gain, loudness/peak normalise, pitch shift in cents, tempo, fades) |
+| Player card (MCP App) | `audio_player` - interactive card in hosts that support MCP Apps (waveform with bar lines and chords, play/pause, +-5 s, drag to select and loop a section, speed 25-200 % keeping pitch, two lanes for the split file); other clients get a standalone HTML player file |
+| Frequency analysis (native C, `clang -O3`) | `frequency_analysis` (tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes), `pitch_classes` (notes heard per bar vs the chart chord) |
+The first analysis of a song takes about a minute; if your MCP client times out, raise its tool
+timeout (Claude Code: `MCP_TOOL_TIMEOUT=600000`).
+
+### Fixing timing by hand (CLI)
+
+```bash
+backlinegen song.mp3 --diagnose                     # review report with suggested fixes
+backlinegen song.mp3 --resync 33:2                  # bar 33 starts 2 beats later (bar 32 is 6 beats)
+backlinegen song.mp3 --anchors 9.5,15.58,21.52      # "a bar starts here": beats between are re-counted
+backlinegen song.mp3 --anchors none                 # clear anchors
+```
+
 ## How it works
 
 | Step | How | Code |
@@ -102,7 +139,10 @@ song bar 1 = DAW bar 2. Each chord change has a marker.
 | Chords | [lv-chordia](https://github.com/openmirlab/lv-chordia) large-vocabulary recogniser; per bar or per beat group (auto: split bars only if the song changes chords inside most bars); longest-sounding root wins. Power chords: a root the recogniser labels both major and minor, with a weak third in the audio, becomes a `5` chord | `chords.py` |
 | Arrangement | Rule-based patterns derived from the grouping: group starts are strong beats, the last beat of each group carries the backbeat; keys use voice leading | `arrange.py` |
 | MIDI | One MIDI beat per tracked beat; the tempo map changes every beat, so notes land at the exact recorded times | `midi.py` |
-| Audio | FluidSynth + GeneralUser GS, mixed with the recording | `render.py` |
+| Audio | FluidSynth + GeneralUser GS, mixed with the recording; bass/keys detuned (pitch bend) to the recording's measured tuning | `render.py` |
+| Diagnosis | Grid confidence per section, downbeat evidence, home-chord landing positions (shift vs drift), chord decisions, suggested fixes | `diagnose.py` |
+| Preprocessing | FFmpeg filter chain in one pass; two-pass linear loudness normalisation | `preprocess.py` |
+| Frequency analysis | C (`native/freq.c`): radix-2 FFT, averaged Hann STFT, interpolated peaks, tuning estimate, band energy, pitch classes; built with `clang -O3`, loaded via ctypes, cached per source hash | `freq.py` |
 | Stems (optional) | [Demucs](https://github.com/adefossez/demucs) htdemucs_6s / htdemucs_ft source separation | `separate.py` |
 
 **Why no LLM / AI audio model?** We tested audio LLMs and an audio-to-audio accompaniment model
@@ -116,7 +156,7 @@ chord recognisers plus explicit MIDI were far more reliable, and they run on a l
 - Auto meter detection is best effort; for 3+2 vs 2+3 the "1" can be ambiguous — pass `--meter`
   and, if needed, `--phase`.
 - At most one chord per beat group (e.g. per half bar in 4/4). Faster changes are reduced to the longest chord.
-- One bar position for the whole song. If the player adds or drops beats (or the song has an odd bar), bars after that point are offset; fix with `--phase` for the main part. Section-wise re-sync is planned.
+- If the player adds or drops beats, or the tracker loses the beat (syncopated or rubato playing), bars drift. `--diagnose` finds it; fix with `--resync` or `--anchors` (or let Claude Code do it via the MCP tools).
 - When chords change every half bar, beat 1 vs beat 3 is a guess (it prefers the home chord on beat 1); check `chart.txt` and use `--phase` if needed.
 - The arrangement is deliberately simple. Use the MIDI with your own instruments for a
   better sound.

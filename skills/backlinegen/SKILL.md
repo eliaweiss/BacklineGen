@@ -1,0 +1,179 @@
+---
+name: backlinegen
+description: Build a MIDI backing track (bass, keys, drums) that follows a solo guitar or piano recording - its free tempo, bars and chords - with the BacklineGen MCP tools, then review and fix the analysis (meter, downbeat, beat-grid drift, odd bars, chords) and render a mix. Also covers stem separation (Demucs), FFmpeg audio preprocessing and native frequency analysis (tuning, notes per bar, spectrum). Use when the user asks for a backing track, backline, accompaniment or play-along for a recording, to isolate an instrument from a song, to clean up / normalise audio, or to check tuning and which notes sound.
+---
+
+# BacklineGen: backing tracks for free-tempo recordings
+
+BacklineGen detects the beats, bars and chords of a recording, writes a MIDI backing (Bass, Keys,
+Drums) on a tempo map that follows the player beat by beat, and renders a mix. The models are good
+but not perfect; **your job is the review**: read the evidence, find what is wrong, fix it with the
+tools, and confirm with the user. Everything runs locally (no API keys).
+
+**You cannot hear the audio.** You reason from numbers (beats, chord timeline, diagnose report) and
+music theory. The user's ears are the ground truth: ask them to listen to `*_split.wav` (left =
+their recording, right = backing) at specific times, and to tell you how they count the song.
+
+## Tools (MCP server `backlinegen`)
+
+| Tool | Use it to |
+|---|---|
+| `analyze(audio, project_dir?, meter?, isolate?, reanalyze?)` | create the project, run detection (~1 min per 4-min song the first time, cached after) |
+| `diagnose(project_dir)` | review report: grid confidence, downbeat evidence, home-chord landing positions, chord decisions, suggested fixes |
+| `chart(project_dir, first_bar?, last_bar?)` | the chord chart, one row per bar (chord, detected label, coverage, note) |
+| `chord_timeline(project_dir, start_s, end_s)` | raw chord segments with their `bar:beat` position - the main evidence for chords and bar lines |
+| `beats(project_dir, start_s, end_s)` | grid beats (`+` = confirmed by the tracker), raw tracked beats, tracker downbeats |
+| `set_timing(project_dir, meter?, phase?, chord_rate?, resync?, anchors?, beat_ms?)` | fix the bar layout (re-detects the chart) |
+| `set_chords(project_dir, edits)` | fix chords per bar, e.g. `{"12": "Dm F", "13": "D5"}` |
+| `render(project_dir, style?, keys_program?, bass_program?, ...)` | write `.mid` + `_backing.wav`, `_mix.wav`, `_split.wav` |
+| `project_info(project_dir)` | current settings and files |
+| `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch); `which` = mix, split (two lanes: recording / backing), backing, source, bass, keys, drums |
+| `separate_stems(audio, stem?, model?, project_dir?, use_stem?)` | split a full-band song with Demucs (guitar, piano, vocals, bass, drums, other); optionally make a stem the project's audio |
+| `audio_info(audio)` | ffprobe + loudness: format, duration, rate, channels, LUFS, true peak, clipping risk |
+| `preprocess_audio(audio, ..., project_dir?)` | one FFmpeg pass: trim, mono, resample, high/low-pass, denoise, gain, loudness/peak normalise, pitch shift (cents), tempo, fades |
+| `set_source(project_dir, audio)` | point a project at another file (stem / preprocessed); detection re-runs |
+| `frequency_analysis(audio or project_dir, start_s?, end_s?)` | native C spectrum (clang -O3): tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes (full + bass) |
+| `pitch_classes(project_dir, first_bar, last_bar)` | which notes sound in each bar next to the chart chord: missing chord tones, strong non-chord notes, bass note |
+
+If the tools are missing, the same engine is available as a CLI: `backlinegen song.mp3 --meter 3+2
+--diagnose` (flags mirror the tools: `--phase`, `--resync BAR:SHIFT`, `--anchors T1,T2`,
+`--chord-rate`, `--style`; chords are edited in `<project>/chords.csv`).
+
+## Workflow
+
+1. **Ask before analysing** (one short question, skip what the user already said): how do they
+   count a bar (4, 3, 6/8, 3+2, ...)? Is it a solo recording or a full band (then use
+   `isolate="guitar"` / `"piano"`)? Do they know the key or chords?
+2. **Prepare the audio if needed** (skip for a clean solo recording):
+   - Full band / mixed song: `separate_stems(audio, stem="guitar")` (or piano, vocals...) and analyse
+     the stem - or `analyze(..., isolate="guitar")` which does both. Check the stem is not empty
+     (RMS above about -45 dBFS; `frequency_analysis` on it should show clear notes).
+   - `audio_info` first when the file may be problematic: clipping (true peak > 0 dBTP), very quiet
+     (below -30 LUFS), noisy, or very long. Then `preprocess_audio` (e.g. `normalize="loudness"`,
+     `highpass_hz=70` for rumble, `denoise=true` for hiss/hum, `start_s`/`duration_s` to work on a
+     section) with `project_dir=` to use the result.
+3. `analyze` with the meter if known (`meter="auto"` otherwise).
+4. `diagnose`. Read it fully (see "Reading the report").
+5. **Fix timing first**, in this order: meter -> downbeat (`phase`) -> drift (`anchors`) ->
+   single slips / odd bars (`resync`). After each change run `diagnose` again. Timing changes
+   re-detect the chord chart, so chord edits made before are lost.
+6. **Then fix chords** with `chart` + `chord_timeline` + `pitch_classes` + music theory, using `set_chords`.
+7. `render`, then `audio_player(project_dir=..., which="split")` so the user can listen right away.
+   When you ask them to check something, open the card on exactly that passage: `start_s`/`end_s`
+   from the chart's bar times (it loops), and `speed=0.75` for fast passages. Ask concrete questions
+   ("does the kick land on your 1 in this loop? does the bass change with you at bar 38?").
+   Clients that cannot show cards (e.g. a terminal) get a standalone HTML player: pass
+   `open_in_browser=true` there, or give the user the path from the result.
+8. Iterate on their feedback. Style/instrument changes (`render(style=...)`) do not need re-analysis.
+
+Keep changes minimal and evidence-based. When evidence conflicts or is weak, ask the user instead
+of guessing - one precise question ("is the chord at 0:27 Dm or F?") beats a silent wrong fix.
+
+## Reading the report
+
+- **Tempo / grid confidence**: share of grid beats confirmed by the beat tracker. Below 50% in a
+  section means the grid was extrapolated there and may gain or lose beats (common with syncopated
+  playing, rubato, or a solo instrument that does not mark the beat).
+- **Meter (auto scores)**: how strongly accents repeat every 3, 4, 5, ... beats. Close scores =
+  uncertain; ask the user.
+- **Downbeat**: which evidence placed bar 1 (accents, chord changes, tracker downbeats). In 4/4
+  with chords changing every half bar, beat 1 vs beat 3 is often a coin flip.
+- **Home chord arrivals** (`time/bar/offset`): where the music returns to the home chord, in
+  beats from the bar line. In a loop-based song these should be steady (usually `+0`).
+  - steady `0` -> bars are aligned.
+  - `SHIFT` = a steady offset by whole beats from some point -> beats were gained/lost (or the
+    song has an odd bar) -> `resync`.
+  - `DRIFT` = the offset slides gradually -> the grid tempo was wrong (tracker lost the beat) ->
+    downbeat `anchors`.
+  - `Note ... beat-group start` = the home chord lands on another group start (e.g. beat 3 in 4/4,
+    beat 4 in 3+2) without accent support: usually the song's harmonic rhythm or anticipation -
+    leave it.
+- **Sections table**: `change-offset` / `accent-offset` = how many beats later the bars would fit
+  the chord changes / accents in that section. Only trust a non-zero offset when both agree.
+- **Chord findings**: power chords (root heard both major and minor with a weak third -> `5`
+  chord), rare labels replaced, low-coverage bars (mixed or passing chords), `N` bars.
+- **Suggested fixes** are hypotheses. Verify each with `chord_timeline` / `beats` before applying.
+
+## Problems and fixes
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Chart pattern has the wrong period (e.g. a 4-chord loop shows up as 3+2 bars, or repeats every 5 beats) | ask how the user counts; meter auto scores | `set_timing(meter="4")` (or `"3+2"`, `"6/8"`...) |
+| The progression starts mid-bar everywhere (e.g. `A Dm / Dm G` instead of `Dm F / Gm A`); home chord sits on beat 3 | `chord_timeline`: does the home chord start at `:3.0`? | `set_timing(phase=...)` (grid beat index of bar 1; `phase=-1` = detect again) |
+| `DRIFT`; low grid confidence; chart pattern changes shape mid-song | `beats` in that span: few `+`; `chord_timeline`: chord lengths stretch | `set_timing(anchors=[...])` - downbeat times, e.g. the home-chord arrivals the report suggests, plus one stable arrival on each side. Snapped to real beats; beats in between are re-counted. Anchors from both drift spans can be combined in one list. |
+| `SHIFT` from one point on; an 8-beat loop measures 10 once | `chord_timeline` around that point: one chord 2 beats longer | `set_timing(resync={"33": 2})` = bar 33 starts 2 beats later (bar 32 becomes 6 beats). Negative = earlier. Real odd bars (2/4 bar, a held chord) are fixed the same way. Not used while anchors are set. |
+| Beats tracked at half or double speed (e.g. 70 BPM for a 140 BPM song) | `beats`: tracked beats every other grid beat or vice versa | `set_timing(beat_ms=...)` with the true beat length, or `meter` with twice/half the beats |
+| Two chords per bar shown as one (or noise split into two) | `chord_timeline`: chords last half a bar consistently? | `set_timing(chord_rate="group")` / `"bar"` |
+| Wrong chord | see "Chord review" | `set_chords({...})` |
+
+### Chord review
+
+The recogniser is an audio model; it confuses chords that share notes and it hears only what is
+played. `pitch_classes` gives you independent evidence per bar (notes heard, bass note, missing
+chord tones, strong non-chord notes - from a native spectrum, tuning-corrected). Use it together
+with repetition and theory:
+- **F vs Dm**: both have F and A; F has C, Dm has D. **C vs Am**: C has G, Am has A. **G vs Em**:
+  G has D, Em has E. The bass note usually decides.
+- **Power chord vs triad**: `missing chord tones` lists the third if it is not played; a `5`
+  chord shows root + fifth only.
+- A strong non-chord note across a whole bar suggests a different chord, a 7th/sus chord, or a
+  slash chord; one in a single bar is usually a melody or passing note - leave it.
+- **Repetition**: songs repeat progressions. If 7 of 8 passes read `Dm F Gm A` and one reads
+  `Dm Dm Gm A`, the odd one is almost surely a misread. Compare repeated sections bar by bar.
+- **Shared-note confusions**: relative major/minor and third-related chords: F <-> Dm, C <-> Am,
+  G <-> Em, Bb <-> Gm, A <-> F#m; also a chord vs its sus/7 version. A chord that lasts twice as
+  long as the others in a steady loop often hides two chords (e.g. "Dm" for 4 beats = Dm + F).
+- **Power chords** (`D5`): no third played. Keep `5` unless the user says the chord is major/minor;
+  it sounds right with either third avoided.
+- **Key**: the home chord (from the report) and the chord set tell the key; chords far outside it
+  are suspicious (but modal/folk music borrows a lot - ask before "fixing" them).
+- **Coverage < 0.55** = mixed bar: check `chord_timeline`; maybe two chords (`"Dm F"`) or a
+  passing chord (keep the main one).
+- **Anticipations** (chords changing half a beat before the bar line, common in Latin, folk and
+  pop): not an error; bar-level chords are right.
+- `N` bars at the start are usually a count-in or intro; keep `N` (the drums tick) unless the user
+  wants the backing to start immediately.
+- When the user tells you the progression, trust it over the detector and apply it with `set_chords`
+  (all affected bars at once).
+
+### Tuning and sound
+
+- `frequency_analysis(project_dir=...)` reports the recording's tuning. `render` detunes the backing
+  to match it automatically (pitch bend on bass/keys, shown as "backing tuned +x cents"); pass
+  `tuning_cents=0` for A440. If an instrument is badly out of tune (more than ~25 cents) chord
+  recognition can suffer: consider `preprocess_audio(pitch_cents=-tuning, project_dir=...)` and tell
+  the user the mix will then use the pitch-corrected recording.
+- Band energies / centroid tell you how bright or muddy a recording is (e.g. little energy above
+  2 kHz = dull, large sub/bass = rumble -> `highpass_hz`).
+- Preprocessing that changes timing (`start_s` trim, `tempo`) makes the backing follow the processed
+  file, not the original - say so when you do it.
+
+## Worked examples
+
+**Solo guitar, 3+2 at ~165 BPM (Am / D5 / C / D5).** User says "it's 3+2". `analyze(meter="3+2")`.
+Report: no fixes suggested; notes say the home chord Am sometimes arrives on beat 4 (start of the
+"2" group) -> anticipation, leave it. Power chord D5 decided because the recogniser heard D 80% / Dm
+20% with a weak third. Render; done.
+
+**Son guitar stem in 4/4, syncopated (Dm F Gm A, two beats each).** Report: grid confidence 25-44%
+in the intro and near the end, `DRIFT` 15-98 s and 179-250 s with suggested anchors at the Dm
+arrivals. Apply all suggested anchors in one `set_timing(anchors=[...])`; diagnose again -> drift
+and shift findings gone, chart reads `Dm | G5 A` consistently. The detector merged F into Dm (4-beat
+Dm in a 2-beat loop) -> `set_chords` to `"Dm F"` / `"Gm A"` on the loop bars after checking with the
+user. Render.
+
+**Full-band song, guitar wanted.** `separate_stems(audio, stem="guitar", project_dir=..., use_stem="guitar")`
+(or `analyze(audio, isolate="guitar")`), check the stem with `frequency_analysis`, then the normal
+workflow. Beats are harder to find on a stem without drums: expect lower grid confidence and use
+anchors.
+
+## Notes
+
+- Project files live in `<audio name>_backline/` next to the audio (or `project_dir`).
+  `chords.csv` can also be edited by hand.
+- Analysis of a 4-minute song takes about a minute on a laptop the first time; stem separation
+  about 30 s per minute of audio on CPU (`device="mps"` on Apple Silicon is faster); both are cached.
+  Everything else takes seconds. The native analyser is compiled once with clang (needs Xcode
+  command line tools / `apt install clang`).
+- Rendering uses a General MIDI soundfont, so it sounds basic; suggest importing the `.mid` into a
+  DAW (with its tempo map) for real instruments.

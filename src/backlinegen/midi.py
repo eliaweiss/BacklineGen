@@ -20,18 +20,28 @@ def beat_to_tick(beat: float) -> int:
     return int(round(PPQ * (1 + beat)))
 
 
-def build_midi(notes: list[Note], grid: np.ndarray, phase: int, beats_per_bar: int,
-               markers: list[tuple[int, str]], programs: dict[str, int] | None = None) -> mido.MidiFile:
-    """grid: beat times (s). phase: grid beat index of bar 1. markers: (grid beat, text)."""
+def build_midi(notes: list[Note], grid: np.ndarray, bars: list[tuple[int, int]],
+               markers: list[tuple[int, str]], programs: dict[str, int] | None = None,
+               tuning_cents: float = 0.0) -> mido.MidiFile:
+    """grid: beat times (s). bars: (grid beat where the bar starts, length in beats).
+    markers: (grid beat, text). The time signature follows the bar lengths, so
+    re-synced (shorter/longer) bars show up as e.g. 2/4 or 6/4 bars in a DAW.
+    tuning_cents: detune bass and keys (pitch bend, default +-2 semitone range) to match a
+    recording that is not tuned to A440."""
     programs = programs or {}
     mid = mido.MidiFile(type=1, ticks_per_beat=PPQ)
+    first = bars[0][0] if bars else 0
 
     meta = [(0, mido.MetaMessage("track_name", name="Tempo map (follows the recording)")),
             (0, mido.MetaMessage("set_tempo", tempo=max(1000, int(round(grid[0] * 1e6))))),
-            (0, mido.MetaMessage("time_signature", numerator=1 + phase, denominator=4))]
+            (0, mido.MetaMessage("time_signature", numerator=1 + first, denominator=4))]
     for i in range(len(grid) - 1):
         meta.append((beat_to_tick(i), mido.MetaMessage("set_tempo", tempo=int(round((grid[i + 1] - grid[i]) * 1e6)))))
-    meta.append((beat_to_tick(phase), mido.MetaMessage("time_signature", numerator=beats_per_bar, denominator=4)))
+    prev_len = None
+    for b0, length in bars:
+        if length != prev_len:
+            meta.append((beat_to_tick(b0), mido.MetaMessage("time_signature", numerator=length, denominator=4)))
+            prev_len = length
     for beat, text in markers:
         meta.append((beat_to_tick(beat), mido.MetaMessage("marker", text=text)))
     mid.tracks.append(_track(meta))
@@ -41,6 +51,9 @@ def build_midi(notes: list[Note], grid: np.ndarray, phase: int, beats_per_bar: i
         ev = [(0, mido.MetaMessage("track_name", name=name.capitalize()))]
         if prog is not None:
             ev.append((0, mido.Message("program_change", channel=ch, program=prog)))
+            if tuning_cents:
+                bend = int(round(max(-200.0, min(200.0, tuning_cents)) / 200 * 8192))
+                ev.append((0, mido.Message("pitchwheel", channel=ch, pitch=max(-8192, min(8191, bend)))))
         for nt in notes:
             if nt.track != name:
                 continue

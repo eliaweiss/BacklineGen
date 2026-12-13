@@ -11,6 +11,8 @@ def parse_meter(s: str) -> list[int] | None:
     s = s.strip().lower()
     if s == "auto":
         return None
+    if not all(part.isdigit() for part in s.replace("+", "/").split("/")):
+        raise ValueError(f"bad meter {s!r}: use auto, 3, 4, 6/8, 3+2, 2+2+3, ...")
     if "+" in s:
         g = [int(x) for x in s.split("+")]
         if any(x < 1 for x in g):

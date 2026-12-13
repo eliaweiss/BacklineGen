@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BacklineGen player</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f26; --panel: #11163a; --line: rgba(139, 157, 255, 0.16); --text: #f4f7ff; --muted: #9aa4d6;
+    --accent: #7c5cff; --accent2: #23d6ff; --sel: rgba(124, 92, 255, 0.22); --sel-edge: #a875ff;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; color: var(--text); }
+  body { padding: 0; }
+  .card {
+    background: radial-gradient(circle at 12% 0%, rgba(124, 83, 255, 0.20), transparent 40%),
+                radial-gradient(circle at 92% 30%, rgba(35, 214, 255, 0.10), transparent 40%), var(--bg);
+    border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px 12px; user-select: none;
+  }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center;
+          background: rgba(124, 92, 255, 0.16); color: #b69bff; flex: none; }
+  .titles { min-width: 0; flex: 1; }
+  .title { font-weight: 650; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip { font-size: 12px; color: var(--muted); border: 1px solid var(--line); padding: 3px 8px; border-radius: 999px; flex: none; }
+  .wave-wrap { position: relative; border-radius: 12px; background: rgba(5, 8, 24, 0.55); border: 1px solid var(--line); }
+  canvas { display: block; width: 100%; height: 172px; cursor: crosshair; touch-action: none; border-radius: 12px; }
+  .phl { position: absolute; top: 4px; transform: translateX(-50%); background: var(--accent); color: #fff; font-size: 11px;
+         padding: 1px 6px; border-radius: 6px; pointer-events: none; font-variant-numeric: tabular-nums; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  button { font: inherit; color: var(--text); background: rgba(139, 157, 255, 0.08); border: 1px solid var(--line);
+           border-radius: 9px; padding: 6px 10px; cursor: pointer; line-height: 1; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover { background: rgba(139, 157, 255, 0.16); }
+  button:disabled { opacity: 0.4; cursor: default; }
+  button.on { background: rgba(124, 92, 255, 0.28); border-color: rgba(168, 117, 255, 0.7); }
+  .play { width: 46px; height: 46px; border-radius: 50%; justify-content: center; padding: 0; border: 0;
+          background: linear-gradient(135deg, #7c5cff, #4f7cff 60%, #23d6ff); box-shadow: 0 6px 20px rgba(79, 124, 255, 0.35); }
+  .play:hover { filter: brightness(1.1); background: linear-gradient(135deg, #7c5cff, #4f7cff 60%, #23d6ff); }
+  .time { font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 600; }
+  .time .cur { color: #b69bff; } .time .dur { color: var(--muted); font-size: 13px; font-weight: 500; }
+  .group { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 11px; border: 1px solid var(--line);
+           background: rgba(17, 22, 58, 0.6); }
+  .label { color: var(--muted); font-size: 12px; margin-right: 2px; }
+  .seltext { font-variant-numeric: tabular-nums; font-size: 12.5px; min-width: 112px; }
+  input[type=range] { accent-color: #7c5cff; width: 150px; }
+  .speedval { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 44px; text-align: right; }
+  .spacer { flex: 1; }
+  .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
+  .status { color: var(--muted); font-size: 13px; padding: 40px 0; text-align: center; }
+  svg { width: 16px; height: 16px; fill: currentColor; }
+  .play svg { width: 20px; height: 20px; }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <header>
+    <div class="icon"><svg viewBox="0 0 24 24"><path d="M9 3v10.6A4 4 0 1 0 11 17V7h6V3H9z"/></svg></div>
+    <div class="titles"><div class="title" id="title">Loading…</div><div class="sub" id="sub"></div></div>
+    <div class="chip" id="chip" hidden></div>
+  </header>
+  <div class="wave-wrap" id="waveWrap">
+    <canvas id="wave"></canvas>
+    <div class="phl" id="phl" hidden>0:00</div>
+  </div>
+  <div class="status" id="status" hidden></div>
+  <div class="row">
+    <button id="back" title="Back 5 s (←)"><svg viewBox="0 0 24 24"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z"/></svg>5s</button>
+    <button id="play" class="play" title="Play / pause (Space)" disabled>
+      <svg id="icPlay" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      <svg id="icPause" viewBox="0 0 24 24" style="display:none"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+    </button>
+    <button id="fwd" title="Forward 5 s (→)">5s<svg viewBox="0 0 24 24"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg></button>
+    <div class="time"><span class="cur" id="cur">0:00.00</span> <span class="dur">/ <span id="dur">0:00.00</span></span></div>
+    <div class="spacer"></div>
+    <div class="group">
+      <span class="label">Speed</span>
+      <button id="slower" title="Slower (−)">−</button>
+      <input type="range" id="speed" min="25" max="200" step="5" value="100" aria-label="speed">
+      <button id="faster" title="Faster (+)">+</button>
+      <span class="speedval" id="speedVal">100%</span>
+      <button id="speedReset" title="Reset speed to 100%">↺</button>
+    </div>
+  </div>
+  <div class="row">
+    <div class="group">
+      <span class="label">Selection</span>
+      <span class="seltext" id="selText">none - drag on the waveform</span>
+      <button id="selStart" title="Set selection start at the playhead ([)">Set start</button>
+      <button id="selEnd" title="Set selection end at the playhead (])">Set end</button>
+      <button id="toSel" title="Jump to selection start (S)">⇤ Start</button>
+      <button id="loop" class="on" title="Loop the selection (L)">⟲ Loop</button>
+      <button id="selClear" title="Clear the selection">Clear</button>
+    </div>
+    <div class="spacer"></div>
+    <button id="bars" class="on" title="Show bar lines and chords" hidden>Bars</button>
+  </div>
+  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed</div>
+</div>
+
+<script id="bg-data" type="application/json">/*__BACKLINEGEN_DATA__*/null</script>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const audio = new Audio();
+  audio.preload = "auto";
+  audio.preservesPitch = true; audio.mozPreservesPitch = true; audio.webkitPreservesPitch = true;
+  const canvas = $("wave"), ctx = canvas.getContext("2d");
+  const S = { data: null, sel: null, loop: true, showBars: true, drag: null, raf: 0, base: null, dpr: 1, speed: 100 };
+
+  // ── formatting ──────────────────────────────────────────────────────────
+  const fmt = (t) => {
+    if (!isFinite(t)) t = 0;
+    const m = Math.floor(t / 60), s = (t % 60).toFixed(2).padStart(5, "0");
+    return `${m}:${s}`;
+  };
+  const fmtShort = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+  const dur = () => (S.data && S.data.duration) || audio.duration || 0;
+
+  // ── drawing ─────────────────────────────────────────────────────────────
+  function layout() {
+    S.dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = Math.max(1, Math.round(w * S.dpr));
+    canvas.height = Math.max(1, Math.round(h * S.dpr));
+    S.base = null;
+    draw();
+  }
+  const AXIS = 18;   // px at the bottom for time ticks
+  const STRIP = 15;  // px above the axis for chord labels (only when there are markers)
+  function buildBase() {
+    const W = canvas.width, H = canvas.height, d = S.data, dpr = S.dpr;
+    const off = document.createElement("canvas");
+    off.width = W; off.height = H;
+    const c = off.getContext("2d");
+    const lanes = d && d.peaks ? d.peaks.length : 0;
+    const strip = (S.showBars && d && d.markers && d.markers.length) ? STRIP * dpr : 0;
+    const top = 6 * dpr, axisTop = H - AXIS * dpr, bottom = axisTop - strip, laneH = (bottom - top) / Math.max(1, lanes);
+    const grad = c.createLinearGradient(0, 0, W, 0);
+    grad.addColorStop(0, "#a875ff"); grad.addColorStop(0.45, "#7c5cff"); grad.addColorStop(0.65, "#4f7cff"); grad.addColorStop(1, "#23d6ff");
+    for (let l = 0; l < lanes; l++) {
+      const p = d.peaks[l], mid = top + laneH * (l + 0.5), amp = laneH / 2 * 0.92;
+      c.fillStyle = grad;
+      for (let x = 0; x < W; x++) {
+        const i0 = Math.floor(x / W * p.length), i1 = Math.max(i0 + 1, Math.floor((x + 1) / W * p.length));
+        let v = 0;
+        for (let i = i0; i < i1 && i < p.length; i++) v = Math.max(v, p[i]);
+        const hgt = Math.max(dpr * 0.6, v * amp);
+        c.fillRect(x, mid - hgt, 1, hgt * 2);
+      }
+      if (d.lane_labels && d.lane_labels[l]) {  // right edge, on a dark tag (the playhead label lives top-left)
+        c.font = `${10.5 * dpr}px system-ui, sans-serif`;
+        const t = d.lane_labels[l], tw = c.measureText(t).width, x = W - tw - 12 * dpr, y = top + laneH * l + 4 * dpr;
+        c.fillStyle = "rgba(5,8,24,0.75)"; c.fillRect(x - 5 * dpr, y, tw + 10 * dpr, 15 * dpr);
+        c.fillStyle = "rgba(244,247,255,0.8)"; c.fillText(t, x, y + 11 * dpr);
+      }
+      if (l > 0) { c.fillStyle = "rgba(139,157,255,0.18)"; c.fillRect(0, top + laneH * l, W, dpr); }
+    }
+    // bar lines + chord labels
+    if (S.showBars && d && d.markers && d.markers.length && dur() > 0) {
+      let lastLabelX = -1e9;
+      c.font = `${10.5 * dpr}px system-ui, sans-serif`;
+      for (const m of d.markers) {
+        const x = Math.round(m.t / dur() * W);
+        c.fillStyle = m.label ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.08)";
+        c.fillRect(x, top, Math.max(1, dpr * 0.6), bottom - top);
+        if (m.label && x - lastLabelX > 8 * dpr && x + c.measureText(m.label).width + 4 * dpr < W) {  // own strip
+          c.fillStyle = "rgba(255,255,255,0.22)"; c.fillRect(x, bottom, Math.max(1, dpr * 0.6), strip);
+          c.fillStyle = "rgba(244,247,255,0.82)";
+          c.fillText(m.label, x + 3 * dpr, bottom + strip - 4 * dpr);
+          lastLabelX = x + c.measureText(m.label).width;
+        }
+      }
+    }
+    // time axis
+    const D = dur();
+    if (D > 0) {
+      const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+      const step = steps.find((s) => D / s <= Math.max(4, W / dpr / 80)) || 600;
+      c.fillStyle = "rgba(154,164,214,0.85)"; c.font = `${10.5 * dpr}px system-ui, sans-serif`;
+      for (let t = 0; t <= D + 1e-6; t += step) {
+        const x = t / D * W;
+        c.fillRect(Math.round(x), axisTop, dpr, 4 * dpr);
+        const label = fmtShort(t), tw = c.measureText(label).width;
+        c.fillText(label, Math.min(W - tw - 2 * dpr, Math.max(0, x - tw / 2)), H - 4 * dpr);
+      }
+    }
+    S.base = off;
+  }
+  function draw() {
+    const W = canvas.width, H = canvas.height, dpr = S.dpr;
+    ctx.clearRect(0, 0, W, H);
+    if (!S.data) return;
+    if (!S.base) buildBase();
+    ctx.drawImage(S.base, 0, 0);
+    const strip = (S.showBars && S.data.markers && S.data.markers.length) ? STRIP * dpr : 0;
+    const D = dur(), bottom = H - AXIS * dpr - strip;
+    if (!(D > 0)) return;
+    const X = (t) => t / D * W;
+    // played part: dim the rest
+    const px = X(audio.currentTime || 0);
+    ctx.fillStyle = "rgba(5,8,24,0.38)";
+    ctx.fillRect(px, 0, W - px, bottom);
+    // selection
+    if (S.sel) {
+      const a = X(S.sel.start), b = X(S.sel.end);
+      ctx.fillStyle = "rgba(124,92,255,0.22)"; ctx.fillRect(a, 0, b - a, bottom);
+      ctx.fillStyle = "#a875ff"; ctx.fillRect(a - dpr, 0, 2 * dpr, bottom); ctx.fillRect(b - dpr, 0, 2 * dpr, bottom);
+      ctx.fillRect(a - 4 * dpr, 0, 8 * dpr, 6 * dpr); ctx.fillRect(b - 4 * dpr, 0, 8 * dpr, 6 * dpr);
+    }
+    // playhead
+    ctx.fillStyle = "#b69bff"; ctx.fillRect(px - dpr, 0, 2 * dpr, bottom);
+    const phl = $("phl");
+    phl.hidden = false; phl.textContent = fmt(audio.currentTime || 0);
+    phl.style.left = `${Math.min(canvas.clientWidth - 28, Math.max(28, px / dpr))}px`;
+  }
+
+  // ── transport ───────────────────────────────────────────────────────────
+  function tick() {
+    if (S.sel && S.loop && !audio.paused && audio.currentTime >= S.sel.end - 0.01) audio.currentTime = S.sel.start;
+    $("cur").textContent = fmt(audio.currentTime);
+    draw();
+    S.raf = audio.paused ? 0 : requestAnimationFrame(tick);
+  }
+  function setPlayingUI() {
+    $("icPlay").style.display = audio.paused ? "" : "none";
+    $("icPause").style.display = audio.paused ? "none" : "";
+  }
+  function togglePlay() {
+    if (!audio.src) return;
+    if (audio.paused) {
+      if (S.sel && (audio.currentTime < S.sel.start || audio.currentTime >= S.sel.end - 0.02)) audio.currentTime = S.sel.start;
+      audio.play().catch((e) => status(`Playback blocked: ${e.message}`));
+    } else audio.pause();
+  }
+  function seek(t) {
+    audio.currentTime = Math.max(0, Math.min(dur() || 0, t));
+    $("cur").textContent = fmt(audio.currentTime);
+    draw();
+  }
+  function setSpeed(pct) {
+    pct = Math.max(25, Math.min(200, Math.round(pct / 5) * 5));
+    S.speed = pct;
+    audio.defaultPlaybackRate = pct / 100;  // survives loading a new source
+    audio.playbackRate = pct / 100;
+    $("speed").value = pct; $("speedVal").textContent = `${pct}%`;
+    $("chip").hidden = pct === 100; $("chip").textContent = `${pct}% speed`;
+  }
+  function setSel(a, b) {
+    if (a == null || b == null || Math.abs(b - a) < 0.05) { S.sel = null; }
+    else S.sel = { start: Math.max(0, Math.min(a, b)), end: Math.min(dur(), Math.max(a, b)) };
+    $("selText").textContent = S.sel ? `${fmt(S.sel.start)} - ${fmt(S.sel.end)} (${(S.sel.end - S.sel.start).toFixed(2)}s)`
+                                     : "none - drag on the waveform";
+    $("toSel").disabled = !S.sel; $("selClear").disabled = !S.sel;
+    draw();
+  }
+  audio.addEventListener("play", () => { setPlayingUI(); if (!S.raf) S.raf = requestAnimationFrame(tick); });
+  audio.addEventListener("pause", () => { setPlayingUI(); draw(); });
+  audio.addEventListener("ended", () => { setPlayingUI(); draw(); });
+  audio.addEventListener("loadedmetadata", () => {
+    audio.playbackRate = S.speed / 100;  // loading a source resets the rate
+    $("dur").textContent = fmt(dur()); $("play").disabled = false; S.base = null; draw();
+  });
+  audio.addEventListener("error", () => status("Could not load the audio."));
+
+  $("play").onclick = togglePlay;
+  $("back").onclick = () => seek(audio.currentTime - 5);
+  $("fwd").onclick = () => seek(audio.currentTime + 5);
+  $("speed").oninput = (e) => setSpeed(+e.target.value);
+  $("slower").onclick = () => setSpeed(S.speed - 5);
+  $("faster").onclick = () => setSpeed(S.speed + 5);
+  $("speedReset").onclick = () => setSpeed(100);
+  $("selStart").onclick = () => setSel(audio.currentTime, S.sel ? S.sel.end : dur());
+  $("selEnd").onclick = () => setSel(S.sel ? S.sel.start : 0, audio.currentTime);
+  $("toSel").onclick = () => S.sel && seek(S.sel.start);
+  $("selClear").onclick = () => setSel(null, null);
+  $("loop").onclick = () => { S.loop = !S.loop; $("loop").classList.toggle("on", S.loop); };
+  $("bars").onclick = () => { S.showBars = !S.showBars; $("bars").classList.toggle("on", S.showBars); S.base = null; draw(); };
+
+  // waveform: click = seek, drag = select, drag an edge = adjust
+  const timeAt = (ev) => {
+    const r = canvas.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * dur();
+  };
+  canvas.addEventListener("pointerdown", (ev) => {
+    if (!(dur() > 0)) return;
+    canvas.setPointerCapture(ev.pointerId);
+    const t = timeAt(ev), tol = 7 / canvas.clientWidth * dur();
+    if (S.sel && Math.abs(t - S.sel.start) < tol) S.drag = { edge: "start", x0: ev.clientX };
+    else if (S.sel && Math.abs(t - S.sel.end) < tol) S.drag = { edge: "end", x0: ev.clientX };
+    else S.drag = { edge: "new", from: t, x0: ev.clientX };
+  });
+  canvas.addEventListener("pointermove", (ev) => {
+    if (!S.drag) {
+      if (S.sel && dur() > 0) {
+        const t = timeAt(ev), tol = 7 / canvas.clientWidth * dur();
+        canvas.style.cursor = Math.abs(t - S.sel.start) < tol || Math.abs(t - S.sel.end) < tol ? "ew-resize" : "crosshair";
+      }
+      return;
+    }
+    const t = timeAt(ev);
+    if (S.drag.edge === "start") setSel(t, S.sel.end);
+    else if (S.drag.edge === "end") setSel(S.sel.start, t);
+    else if (Math.abs(ev.clientX - S.drag.x0) > 4) setSel(S.drag.from, t);
+  });
+  canvas.addEventListener("pointerup", (ev) => {
+    const d = S.drag; S.drag = null;
+    if (d && d.edge === "new" && Math.abs(ev.clientX - d.x0) <= 4) seek(timeAt(ev));
+    else if (d && S.sel && (audio.currentTime < S.sel.start || audio.currentTime > S.sel.end)) seek(S.sel.start);
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" && e.key !== " ") return;
+    const k = e.key;
+    if (k === " ") { e.preventDefault(); if (!e.repeat) togglePlay(); }
+    else if (k === "ArrowLeft") seek(audio.currentTime - 5);
+    else if (k === "ArrowRight") seek(audio.currentTime + 5);
+    else if (k === "[") $("selStart").click();
+    else if (k === "]") $("selEnd").click();
+    else if (k === "s" || k === "S") $("toSel").click();
+    else if (k === "l" || k === "L") $("loop").click();
+    else if (k === "-" || k === "_") $("slower").click();
+    else if (k === "+" || k === "=") $("faster").click();
+  });
+  // Space would also "click" the focused button on keyup: keep it for play/pause only.
+  window.addEventListener("keyup", (e) => { if (e.key === " " && e.target.tagName !== "INPUT") e.preventDefault(); });
+  document.querySelectorAll("button").forEach((b) => b.addEventListener("mouseup", () => b.blur()));
+  new ResizeObserver(() => layout()).observe($("waveWrap"));
+
+  function status(msg) { const s = $("status"); s.hidden = !msg; s.textContent = msg || ""; }
+
+  // ── data ────────────────────────────────────────────────────────────────
+  function load(data, src) {
+    S.data = data;
+    $("title").textContent = data.title || "Audio";
+    $("sub").textContent = data.subtitle || "";
+    $("dur").textContent = fmt(data.duration || 0);
+    $("bars").hidden = !(data.markers && data.markers.length);
+    setSpeed(Math.round((data.speed || 1) * 100));
+    S.base = null; layout();
+    if (data.selection) setSel(data.selection[0], data.selection[1]); else setSel(null, null);
+    if (src) {
+      audio.src = src;
+      if (data.selection) audio.addEventListener("loadedmetadata", () => seek(data.selection[0]), { once: true });
+      status("");
+    } else status("Audio data missing.");
+  }
+
+  // Standalone file: data is embedded.
+  const embedded = JSON.parse($("bg-data").textContent.replace("/*__BACKLINEGEN_DATA__*/", "") || "null");
+  if (embedded) { load(embedded, embedded.src); return; }
+
+  // MCP App: JSON-RPC over postMessage with the host (ext-apps spec).
+  let nextId = 1;
+  const pending = new Map();
+  const send = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++; pending.set(id, { resolve, reject }); send({ id, method, params });
+  });
+  const notify = (method, params) => send({ method, params });
+  let hostCaps = {};
+  async function onToolResult(res) {
+    const data = res && res.structuredContent;
+    if (!data) { status((res && res.content && res.content[0] && res.content[0].text) || "No player data."); return; }
+    let src = res._meta && res._meta["backlinegen/audio"];
+    if (!src && data.audio_token && hostCaps.serverTools) {
+      try {
+        status("Loading audio…");
+        const r = await request("tools/call", { name: "player_audio", arguments: { token: data.audio_token } });
+        src = r && r._meta && r._meta["backlinegen/audio"];
+      } catch (e) { status(`Could not fetch audio: ${e.message || e}`); }
+    }
+    load(data, src);
+  }
+  window.addEventListener("message", (ev) => {
+    const m = ev.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id != null && pending.has(m.id) && !m.method) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(new Error(m.error.message || "error")) : p.resolve(m.result);
+      return;
+    }
+    if (m.method === "ui/notifications/tool-result") onToolResult(m.params);
+    else if (m.method === "ui/notifications/tool-cancelled") status(`Cancelled: ${(m.params && m.params.reason) || ""}`);
+    else if (m.method === "ui/resource-teardown") { audio.pause(); if (m.id != null) send({ id: m.id, result: {} }); }
+    else if (m.method === "ping" && m.id != null) send({ id: m.id, result: {} });
+  });
+  status("Waiting for the host…");
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "backlinegen-player", version: "1.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  }).then((r) => {
+    hostCaps = (r && r.hostCapabilities) || {};
+    notify("ui/notifications/initialized", {});
+  }).catch((e) => status(`Host handshake failed: ${e.message || e}`));
+  let lastH = 0;
+  new ResizeObserver(() => {
+    const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (Math.abs(h - lastH) > 1) { lastH = h; notify("ui/notifications/size-changed", { width: document.documentElement.clientWidth, height: h }); }
+  }).observe(document.body);
+})();
+</script>
+</body>
+</html>

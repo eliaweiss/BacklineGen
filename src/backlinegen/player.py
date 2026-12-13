@@ -1,0 +1,95 @@
+"""Audio player card: data for the MCP App view (ui/player.html) and a standalone HTML file.
+
+The card shows the waveform (two lanes for the split file: recording / backing), bar lines
+with chords from the chart, a playhead, a draggable loop selection, play/pause, +-5 s, and
+speed 25-200 % without pitch change. The audio is embedded as a compressed data: URI, so the
+card works inside a sandboxed iframe without network access.
+"""
+
+import base64
+import hashlib
+import json
+import pathlib
+import subprocess
+from importlib import resources
+
+import numpy as np
+
+from .audio import decode, require
+
+PLAYER_URI = "ui://backlinegen/player.html"
+DATA_PLACEHOLDER = "/*__BACKLINEGEN_DATA__*/null"
+PEAK_BINS = 1600
+
+
+def player_html() -> str:
+    return resources.files("backlinegen").joinpath("ui/player.html").read_text(encoding="utf-8")
+
+
+def encode_audio(path: pathlib.Path, cache: pathlib.Path) -> tuple[pathlib.Path, int]:
+    """Compressed copy for the browser (MP3; 96 kb/s stereo, 64 kb/s mono). Returns (file, channels)."""
+    require("ffmpeg", "Install it, e.g. `brew install ffmpeg` or `apt install ffmpeg`.")
+    from .preprocess import probe
+
+    ch = min(2, max(1, probe(path)["channels"] or 1))
+    st = path.stat()
+    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ch}".encode()).hexdigest()[:12]
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{path.stem[:40]}-{key}.mp3"
+    if not out.exists():
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", str(ch), "-ar", "44100",
+                        "-c:a", "libmp3lame", "-b:a", "96k" if ch == 2 else "64k", str(out)], check=True)
+    return out, ch
+
+
+def peaks(path: pathlib.Path, lanes: int) -> tuple[list[list[float]], float]:
+    """Max-abs envelope per channel (PEAK_BINS values each, 0..1 normalised) and duration."""
+    sr = 8000
+    x = decode(path, sr, lanes)
+    dur = len(x) / sr
+    n = max(1, len(x) // PEAK_BINS)
+    usable = x[: n * PEAK_BINS] if len(x) >= PEAK_BINS else np.pad(x, ((0, PEAK_BINS - len(x)), (0, 0)))
+    env = np.abs(usable).reshape(PEAK_BINS, -1, lanes).max(axis=1)  # (bins, lanes)
+    top = float(env.max()) or 1.0
+    return [[round(float(v), 3) for v in env[:, c] / top] for c in range(lanes)], dur
+
+
+def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "",
+          markers: list[dict] | None = None, selection: tuple[float, float] | None = None,
+          speed: float = 1.0, lane_labels: list[str] | None = None, split_lanes: bool = False
+          ) -> tuple[dict, str, pathlib.Path]:
+    """Returns (structured data for the view, audio data: URI, compressed audio file)."""
+    mp3, ch = encode_audio(path, cache)
+    lanes = 2 if (split_lanes and ch == 2) else 1
+    pk, dur = peaks(path, lanes)
+    data = {
+        "title": title, "subtitle": subtitle, "duration": round(dur, 3), "peaks": pk,
+        "lane_labels": (lane_labels or [])[:lanes] if lanes > 1 else [],
+        "markers": markers or [], "speed": max(0.25, min(2.0, float(speed or 1.0))),
+        "selection": [round(float(selection[0]), 3), round(float(selection[1]), 3)] if selection else None,
+    }
+    uri = "data:audio/mpeg;base64," + base64.b64encode(mp3.read_bytes()).decode("ascii")
+    return data, uri, mp3
+
+
+def write_standalone(data: dict, uri: str, out: pathlib.Path) -> pathlib.Path:
+    """Self-contained HTML player (audio embedded) for hosts that cannot show MCP App cards."""
+    payload = json.dumps({**data, "src": uri}).replace("</", "<\\/")
+    html = player_html()
+    if DATA_PLACEHOLDER not in html:
+        raise RuntimeError("player.html has no data placeholder")
+    out.write_text(html.replace(DATA_PLACEHOLDER, payload, 1), encoding="utf-8")
+    return out
+
+
+def bar_markers(rows: list[dict], meter_beats: int) -> list[dict]:
+    """Bar lines from a chord chart: label = bar number + chord where the chord changes."""
+    out, prev = [], None
+    for r in rows:
+        chord = r["chord"]
+        label = f"{r['bar']} {chord}" if chord != prev and chord != "N" else ""
+        if int(r.get("beats", meter_beats)) != meter_beats and not label:
+            label = f"{r['bar']} ({r['beats']})"
+        out.append({"t": round(float(r["start_s"]), 3), "label": label})
+        prev = chord
+    return out

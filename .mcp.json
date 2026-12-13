@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "backlinegen": {
+      "command": ".venv/bin/backlinegen-mcp",
+      "args": []
+    }
+  }
+}

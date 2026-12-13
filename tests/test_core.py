@@ -60,7 +60,7 @@ def test_power_chord_voicing_has_no_third():
 def test_groove_follows_grouping():
     for grouping, kicks, snares in (([3, 2], [0, 3], [2, 4]), ([2, 2], [0, 2], [1, 3])):
         bars = [[parse_name("Am")] * len(grouping)]
-        notes = arrange(bars, [0], grouping, STYLES["basic"], humanize=0)
+        notes = arrange(bars, [(0, grouping)], STYLES["basic"], humanize=0)
         assert sorted(n.start for n in notes if n.track == "drums" and n.pitch == 36) == kicks
         assert sorted(n.start for n in notes if n.track == "drums" and n.pitch == 37) == snares
 
@@ -70,8 +70,8 @@ def test_midi_tempo_map_follows_free_tempo(tmp_path):
     grid = 0.37 + np.cumsum(rng.uniform(0.30, 0.45, 60))  # drifting tempo, first beat at ~0.7 s
     chords = [[parse_name(c)] * 2 for c in ["Am", "D5", "C", "D5"] * 3]
     bar_beat0 = list(range(0, 60, 5))
-    notes = arrange(chords, bar_beat0, [3, 2], STYLES["basic"])
-    mid = build_midi(notes, grid, 0, 5, [(0, "bar 1: Am")])
+    notes = arrange(chords, [(b, [3, 2]) for b in bar_beat0], STYLES["basic"])
+    mid = build_midi(notes, grid, [(b, 5) for b in bar_beat0], [(0, "bar 1: Am")])
     path = tmp_path / "t.mid"
     mid.save(path)
     got = np.array(sorted(note_on_times(path)))
@@ -92,7 +92,7 @@ def test_cells():
 
 
 def test_split_bar_bass_follows_chord_change():
-    notes = arrange([parse_cell("Dm F", 2)], [0], [2, 2], STYLES["basic"], humanize=0)
+    notes = arrange([parse_cell("Dm F", 2)], [(0, [2, 2])], STYLES["basic"], humanize=0)
     bass = sorted((n.start, n.pitch % 12) for n in notes if n.track == "bass")
     assert bass == [(0, 2), (2, 5)]  # D root on 1, F root on 3 (not the fifth of D)
 
@@ -100,3 +100,11 @@ def test_split_bar_bass_follows_chord_change():
 def test_chord_changes_vote_for_bar_starts():
     sc = change_scores(np.array([2.0, 6.0, 10.0, 14.0]), [2, 2])  # changes every 4 beats from beat 2
     assert int(np.argmax(sc)) == 2
+
+
+def test_backing_tuning_pitch_bend(tmp_path):
+    grid = np.arange(20) * 0.5 + 0.2
+    notes = arrange([[parse_name("Am")] * 2] * 4, [(b, [2, 2]) for b in range(0, 16, 4)], STYLES["basic"])
+    mid = build_midi(notes, grid, [(b, 4) for b in range(0, 16, 4)], [], tuning_cents=10)
+    bends = {m.channel: m.pitch for t in mid.tracks for m in t if m.type == "pitchwheel"}
+    assert bends == {0: 410, 1: 410}  # bass + keys, not drums (channel 9)

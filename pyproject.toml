@@ -9,6 +9,7 @@ dependencies = [
     "beat-this>=1.1",     # beat tracking (CPJKU, MIT)
     "lv-chordia>=1.1",    # chord recognition (MIT)
     "librosa>=0.10",
+    "mcp>=2.3",           # MCP server for agents (backlinegen-mcp)
     "mido>=1.3",
     "numpy",
     "soundfile",
@@ -18,6 +19,7 @@ dependencies = [
 [project.scripts]
 backlinegen = "backlinegen.cli:main"
 backlinegen-stems = "backlinegen.separate:main"
+backlinegen-mcp = "backlinegen.server:main"
 
 [project.optional-dependencies]
 stems = ["demucs>=4.1"]   # stem separation (Meta, MIT): backlinegen-stems, backlinegen --isolate

@@ -136,10 +136,11 @@ def per_span(segments, bar_starts: np.ndarray, bar_ends: np.ndarray, y: np.ndarr
             bars.append(None)
             continue
         root = max(votes, key=votes.get)
+        cover = float(votes[root] / max(e - s, 1e-9))
         f0 = int(s * sr / hop)
         c = C[:, f0:max(f0 + 1, int(e * sr / hop))].mean(1)
         third = max(c[(root + 3) % 12], c[(root + 4) % 12]) / max(c[root], c[(root + 7) % 12], 1e-9)
-        bars.append((root, max(quals[root], key=quals[root].get), float(third)))
+        bars.append((root, max(quals[root], key=quals[root].get), float(third), cover))
 
     # Pass 2: decide each root's song-wide quality.
     thirds: dict[int, list[float]] = {}
@@ -162,9 +163,9 @@ def per_span(segments, bar_starts: np.ndarray, bar_ends: np.ndarray, y: np.ndarr
     out = []
     for bar in bars:
         if bar is None:
-            out.append({"chord": "N", "detected": "N", "note": "no chord"})
+            out.append({"chord": "N", "detected": "N", "note": "no chord", "coverage": 0.0})
             continue
-        root, q, _third = bar
+        root, q, _third, cover = bar
         detected = Chord(root, q).name
         uq, why = usual[root]
         note = ""
@@ -174,18 +175,28 @@ def per_span(segments, bar_starts: np.ndarray, bar_ends: np.ndarray, y: np.ndarr
             q, note = uq, f"rare {detected} -> {why}"
         if q not in QUALITIES:  # a label we can't voice: plain triad
             q = "m" if "m" in q else ""
-        out.append({"chord": Chord(root, q).name, "detected": detected, "note": note})
+        out.append({"chord": Chord(root, q).name, "detected": detected, "note": note,
+                    "coverage": round(cover, 2)})
     return out
 
 
 def tonic_root(segments) -> int | None:
-    """The root that sounds longest in the song: a good guess for the home chord."""
+    """Best guess for the home chord's root.
+
+    Songs usually end on the home chord, so the root of the last chord wins unless
+    it is rare (under half the time of the most-used root); then the most-used root.
+    """
     t: dict[int, float] = {}
+    last = None
     for a, b, lab in segments:
         ch = parse_harte(lab)
         if ch is not None:
             t[ch.root] = t.get(ch.root, 0) + (b - a)
-    return max(t, key=t.get) if t else None
+            last = ch.root
+    if not t:
+        return None
+    top = max(t, key=t.get)
+    return last if last is not None and t[last] >= 0.5 * t[top] else top
 
 
 def change_times(segments, tonic_weight: float = 2.0) -> tuple[list[float], list[float]]:
@@ -222,25 +233,26 @@ def parse_cell(cell: str, n_groups: int) -> list[Chord | None]:
     return [parse_name(x) for x in parts]
 
 
-def write_csv(path: pathlib.Path, bar_starts, cells: list[str], detected: list[str], notes: list[str],
-              meter: str) -> None:
+CSV_FIELDS = ["bar", "start_s", "beats", "chord", "detected", "coverage", "note"]
+
+
+def write_csv(path: pathlib.Path, rows: list[dict], key: str) -> None:
+    """rows: dicts with CSV_FIELDS. `key` identifies the bar layout the chart belongs to."""
     with open(path, "w", newline="") as f:
-        f.write(f"# meter={meter}  Edit 'chord' (Am, D5, G7, C/E, N = none; 'Dm F' = one chord per beat group)"
+        f.write(f"# layout={key}  Edit 'chord' (Am, D5, G7, C/E, N = none; 'Dm F' = one chord per beat group)"
                 " and re-run.\n")
-        w = csv.writer(f)
-        w.writerow(["bar", "start_s", "chord", "detected", "note"])
-        for i, row in enumerate(zip(bar_starts, cells, detected, notes), 1):
-            t, c, d, n = row
-            w.writerow([i, f"{t:.3f}", c, d, n])
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
 
 
-def read_csv(path: pathlib.Path) -> tuple[str | None, dict[int, str]]:
-    """Returns (meter written in the header, {bar: chord cell})."""
+def read_csv(path: pathlib.Path) -> tuple[str | None, list[dict]]:
+    """Returns (layout key from the header, rows)."""
     lines = path.read_text().splitlines()
-    meter = None
+    key = None
     if lines and lines[0].startswith("#"):
-        m = re.search(r"meter=(\S+)", lines[0])
-        meter = m.group(1) if m else None
+        m = re.search(r"(?:layout|meter)=(\S+)", lines[0])
+        key = m.group(1) if m else None
         lines = lines[1:]
-    rows = csv.DictReader(lines)
-    return meter, {int(r["bar"]): r["chord"].strip() for r in rows}
+    return key, list(csv.DictReader(lines))

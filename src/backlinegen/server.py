@@ -1,0 +1,513 @@
+"""BacklineGen MCP server: lets an agent (e.g. Claude Code) analyse a song, review the
+analysis, fix timing and chords, and render the backing track.
+
+Run: backlinegen-mcp   (stdio transport)
+Register with Claude Code: claude mcp add backlinegen -- /path/to/.venv/bin/backlinegen-mcp
+"""
+
+import functools
+import json
+import sys
+import time
+
+import numpy as np
+
+from mcp.server.apps import Apps, client_supports_apps
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import CallToolResult, TextContent
+
+from .arrange import STYLES
+from .chords import parse_harte
+from .player import PLAYER_URI
+from .project import Project, chart_text
+
+INSTRUCTIONS = """BacklineGen builds a MIDI backing track (bass, keys, drums) that follows a free-tempo solo
+recording (guitar or piano): its beats, bars and chords. Workflow: analyze -> diagnose -> review chart /
+chord_timeline / beats -> fix timing (set_timing) first, then chords (set_chords) -> diagnose again ->
+render -> ask the user to listen to the *_split.wav (you cannot hear it). See the backlinegen skill for
+the full review guide."""
+
+_projects: dict[str, Project] = {}
+_player_files: dict[str, "pathlib.Path"] = {}  # audio_token -> compressed audio, for player_audio
+apps = Apps()
+
+
+def _wrap(fn):
+    """Input mistakes come back as readable tool errors (not a generic failure)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except (ValueError, FileNotFoundError, KeyError, IndexError, RuntimeError, SystemExit) as e:
+            raise ToolError(f"{type(e).__name__}: {e}") from e
+    return wrapper
+
+
+def tool(fn):
+    """Register a plain MCP tool."""
+    return mcp.tool()(_wrap(fn))
+
+
+# ── audio player card (MCP App) ───────────────────────────────────────────────
+
+def _fmt(t: float) -> str:
+    return f"{int(t // 60)}:{t % 60:05.2f}"
+
+
+@apps.tool(resource_uri=PLAYER_URI, name="audio_player", title="Audio player", description=(
+    "Show an interactive audio player card: waveform, play/pause, +-5 s, drag to select a section and loop it, "
+    "speed 25-200 % without pitch change, bar lines with chords. Plays a file (audio=...) or a project's "
+    "rendered audio (project_dir=..., which = mix | split | backing | source | bass | keys | drums; renders "
+    "first if needed). split shows two lanes: the recording and the backing. start_s/end_s preselect a "
+    "section, speed sets the initial speed (0.25-2.0). Hosts without MCP App cards get a standalone HTML "
+    "player file instead (open_in_browser=true opens it)."))
+@_wrap
+def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None = None, which: str = "mix",
+                 start_s: float | None = None, end_s: float | None = None, speed: float = 1.0,
+                 show_bars: bool = True, open_in_browser: bool = False) -> CallToolResult:
+    import pathlib
+    import subprocess as sp
+    import uuid
+
+    from . import player
+    from .render import cache_dir
+
+    if bool(audio) == bool(project_dir):
+        raise ValueError("give either audio or project_dir")
+    markers, lane_labels, subtitle = [], None, ""
+    if project_dir:
+        p = _open(project_dir)
+        files = {"mix": f"{p.name}_mix.wav", "split": f"{p.name}_split.wav", "backing": f"{p.name}_backing.wav",
+                 "bass": f"{p.name}_bass.wav", "keys": f"{p.name}_keys.wav", "drums": f"{p.name}_drums.wav"}
+        if which == "source":
+            path = p.source
+        elif which in files:
+            path = p.dir / files[which]
+            if not path.exists():
+                _log(f"rendering for the player ({which}) ...")
+                p.render(stems=which in ("bass", "keys", "drums"))
+        else:
+            raise ValueError(f"which must be one of source, {', '.join(files)}")
+        lay = p.layout()
+        if show_bars:
+            markers = player.bar_markers(p.chart(), sum(lay.grouping))
+        lane_labels = ["recording", "backing"] if which == "split" else None
+        subtitle = f"{which} · meter {lay.meter} · {len(lay.bars)} bars · ~{60 / float(np.median(np.diff(lay.grid))):.0f} BPM"
+        title, cache, html_dir = f"{p.name} — {which}", p.dir / "player", p.dir
+    else:
+        path = _audio_path(audio)
+        title, cache = path.name, cache_dir() / "player"
+        html_dir = cache
+    sel = (float(start_s or 0.0), float(end_s)) if end_s is not None else None
+    data, uri, mp3 = player.build(path, cache, title, subtitle, markers, sel, speed, lane_labels,
+                                  split_lanes=(which == "split"))
+    token = uuid.uuid4().hex
+    _player_files[token] = mp3
+    data["audio_token"] = token
+    html_dir.mkdir(parents=True, exist_ok=True)
+    html = player.write_standalone(data, uri, html_dir / f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html")
+    shown = client_supports_apps(ctx)
+    opened = False
+    if open_in_browser:
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        try:
+            sp.Popen([opener, str(html)], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            opened = True
+        except OSError:
+            pass
+    text = (f"{'Player card shown' if shown else 'This client cannot show the player card'} for {title} "
+            f"({_fmt(data['duration'])}"
+            + (f", selection {_fmt(sel[0])}-{_fmt(sel[1])}" if sel else "")
+            + (f", speed {data['speed']:.0%}" if data["speed"] != 1 else "") + "). "
+            f"Standalone player (open in a browser): {html}" + (" - opened in the browser." if opened else "."))
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data,
+                          meta={"backlinegen/audio": uri})
+
+
+@apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_audio",
+           description="Audio data for a player card (called by the card itself; not for the model).")
+@_wrap
+def player_audio(token: str) -> CallToolResult:
+    import base64
+
+    path = _player_files.get(token)
+    if path is None or not path.exists():
+        raise ValueError("unknown or expired audio token")
+    uri = "data:audio/mpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+    return CallToolResult(content=[TextContent(type="text", text="audio data delivered")],
+                          structured_content={"ok": True}, meta={"backlinegen/audio": uri})
+
+
+def _player_resource_html() -> str:
+    from .player import player_html
+
+    return player_html()
+
+
+apps.add_html_resource(PLAYER_URI, _player_resource_html(), name="BacklineGen audio player",
+                       description="Waveform player with section looping and speed control", prefers_border=False)
+mcp = MCPServer(name="backlinegen", instructions=INSTRUCTIONS, extensions=[apps])
+
+
+def _log(msg: str) -> None:
+    print(f"[backlinegen {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _open(project_dir: str) -> Project:
+    p = _projects.get(project_dir)
+    if p is None:
+        p = Project(project_dir, log=_log)
+        _projects[str(p.dir)] = _projects[project_dir] = p
+    return p
+
+
+def _summary(p: Project, bars_shown: int = 16) -> str:
+    lay, s = p.layout(), p.settings
+    ibi = np.diff(lay.grid)
+    rows = p.chart()
+    irregular = [f"{r['bar']}({r['beats']})" for r in rows if int(r["beats"]) != sum(lay.grouping)]
+    scores = f" auto scores {dict((k, round(v, 2)) for k, v in lay.meter_scores.items())}" if lay.meter_scores else ""
+    return (f"project_dir: {p.dir}\n"
+            f"audio: {p.meta['source']}{' (isolated ' + p.meta['isolate'] + ')' if p.meta.get('isolate') else ''}\n"
+            f"tempo ~{60 / np.median(ibi):.0f} BPM, {len(lay.grid)} beats; meter {lay.meter}{scores}; "
+            f"bar 1 at {lay.bar_start_s(0):.2f}s ({lay.phase_method}); {len(rows)} bars"
+            + (f"; irregular bars: {', '.join(irregular)}" if irregular else "") + "\n"
+            f"settings: meter={s.meter} phase={s.phase} chord_rate={s.chord_rate} resync={s.resync} "
+            f"anchors={len(s.anchors)} style={s.style}\n\n"
+            + chart_text(rows, lay.meter, last_bar=bars_shown))
+
+
+@tool
+def analyze(audio: str, project_dir: str | None = None, meter: str = "auto", isolate: str | None = None,
+            reanalyze: bool = False) -> str:
+    """Analyse a recording (beats, meter, downbeat, chords) and create/open its project.
+
+    audio: path to an audio file (mp3/wav/m4a/flac) or a yt-dlp URL.
+    project_dir: where to keep the project (default: <audio name>_backline next to the audio).
+    meter: 'auto' or how the bar is counted: '4', '3', '6/8', '3+2', '2+2+3', ... Ask the user if unsure.
+    isolate: for a full-band recording, separate this stem first (guitar, piano, vocals, bass) with Demucs.
+    reanalyze: re-run the models (otherwise the cached analysis is used; first run takes ~1 min per 4-min song).
+    Returns the project summary and the first bars of the chord chart. Next: call diagnose.
+    """
+    p = Project.create(audio, project_dir, isolate, log=_log)
+    _projects[str(p.dir)] = p
+    p.update(meter=meter)
+    p.analyze(reanalyze=reanalyze)
+    p.chart(redetect=reanalyze)
+    return _summary(p)
+
+
+@tool
+def diagnose(project_dir: str) -> str:
+    """Review report: tempo/grid confidence per section, downbeat evidence, where the home chord lands
+    in the bar (detects drift and shifted bars), chord decisions (power chords, rare labels, mixed bars),
+    and suggested fixes (resync / downbeat anchors). Verify suggestions before applying them."""
+    from .diagnose import diagnose as run, format_report
+
+    return format_report(run(_open(project_dir)))
+
+
+@tool
+def chart(project_dir: str, first_bar: int = 1, last_bar: int = 0) -> str:
+    """The chord chart as a table: bar, start time, length in beats, chord (what will be played),
+    detected (recogniser label), coverage (share of the bar the chord sounds; low = mixed/passing),
+    note (why a chord was changed). last_bar=0 means to the end."""
+    p = _open(project_dir)
+    rows = [r for r in p.chart() if first_bar <= int(r["bar"]) <= (last_bar or 10 ** 9)]
+    lines = [f"meter {p.layout().meter}; a cell like 'Dm F' = one chord per beat group",
+             "bar | start_s | beats | chord | detected | coverage | note"]
+    lines += [f"{r['bar']} | {float(r['start_s']):.2f} | {r['beats']} | {r['chord']} | {r['detected']} | "
+              f"{r['coverage']} | {r['note']}" for r in rows]
+    return "\n".join(lines)
+
+
+@tool
+def chord_timeline(project_dir: str, start_s: float = 0.0, end_s: float = 60.0) -> str:
+    """Raw chord-recogniser segments between two times, each with its position in the current bars
+    (bar:beat, 1-based; e.g. 12:3.0 = bar 12, beat 3). Use it to check a bar, find exactly where a
+    chord changes, or spot anticipations (changes just before a bar line)."""
+    p = _open(project_dir)
+    a, lay = p.analyze(), p.layout()
+    beat_idx = lambda t: float(np.interp(t, lay.grid, np.arange(len(lay.grid))))
+    out = ["start_s - end_s | label | chord | starts at bar:beat | length (beats)"]
+    for s0, s1, lab in a["segments"]:
+        if s1 < start_s or s0 > end_s:
+            continue
+        b = beat_idx(s0)
+        k = lay.bar_of_beat(b)
+        ch = parse_harte(lab)
+        out.append(f"{s0:7.2f} - {s1:7.2f} | {lab:10s} | {ch.name if ch else 'N':6s} | "
+                   f"{k + 1}:{b - lay.bars[k][0] + 1:.1f} | {beat_idx(s1) - b:.1f}")
+    return "\n".join(out)
+
+
+@tool
+def beats(project_dir: str, start_s: float = 0.0, end_s: float = 30.0) -> str:
+    """The beat grid between two times: each grid beat with its bar:beat label and whether the beat
+    tracker confirmed it (within 40 ms), plus the tracker's raw beats and downbeats there. Use it to
+    choose downbeat anchors or to see where the grid gains/loses beats."""
+    p = _open(project_dir)
+    a, lay = p.analyze(), p.layout()
+    tracked = np.sort(np.array(a["beats"]))
+    starts = {b0: k for k, (b0, _) in enumerate(lay.bars)}
+    lines = ["grid beats (time s / bar:beat, + = confirmed by tracker, | = bar line):"]
+    cells = []
+    for i, t in enumerate(lay.grid):
+        if not start_s <= t <= end_s:
+            continue
+        k = lay.bar_of_beat(i)
+        ok = np.min(np.abs(tracked - t)) < 0.04
+        cells.append(f"{t:.2f}/{k + 1}:{i - lay.bars[k][0] + 1}{'+' if ok else ''}"
+                     + (" |" if i + 1 in starts else ""))
+    lines.append(" ".join(cells))
+    lines.append("tracked beats: " + " ".join(f"{t:.2f}" for t in tracked if start_s <= t <= end_s))
+    db = [t for t in a.get("downbeats", []) if start_s <= t <= end_s]
+    lines.append("tracker downbeats (unreliable in odd meters): " + " ".join(f"{t:.2f}" for t in db))
+    return "\n".join(lines)
+
+
+@tool
+def set_timing(project_dir: str, meter: str | None = None, phase: int | None = None,
+               chord_rate: str | None = None, resync: dict[str, int] | None = None,
+               anchors: list[float] | None = None, beat_ms: float | None = None) -> str:
+    """Change how beats and bars are laid out. Only the given arguments change.
+
+    meter: '4', '3', '6/8', '3+2', 'auto', ...
+    phase: grid beat index (0-based) of the first downbeat (moves every bar line).
+    chord_rate: 'auto' | 'bar' | 'group' (one chord per bar, or per beat group e.g. half bar in 4/4).
+    resync: {"bar": shift} - that bar starts `shift` beats later (negative = earlier); the bar before
+            gets longer/shorter. Fixes a single gained/lost beat or a real odd bar. {} clears.
+    anchors: downbeat times in seconds ("a bar starts here"), snapped to tracked beats. Between anchors
+             beats are re-counted, so this fixes drift where the grid gained/lost beats. [] clears.
+             While anchors are set, resync is ignored.
+    beat_ms: force the beat length used to build the grid (e.g. when the tracker locked to half/double time).
+    Timing changes re-detect the chord chart (manual chord edits are lost), so fix timing before chords.
+    """
+    p = _open(project_dir)
+    changes = {k: v for k, v in dict(meter=meter, phase=phase, chord_rate=chord_rate, resync=resync,
+                                     anchors=anchors, beat_ms=beat_ms).items() if v is not None}
+    if phase is not None and phase < 0:
+        changes["phase"] = None  # -1 = detect again
+    changed = p.update(**changes)
+    return f"changed: {changed or 'nothing'}\n" + _summary(p)
+
+
+@tool
+def set_chords(project_dir: str, edits: dict[str, str]) -> str:
+    """Set the chord of bars: {"12": "Dm", "13": "Dm F", "40": "N"}. A single chord fills the bar;
+    several (space-separated) give one chord per beat group (e.g. 2 in 4/4, 2 in 3+2). Names: Am, D5,
+    G7, Fmaj7, Bbm7b5, Esus4, C/E, N (no chord). Edits are kept until the timing changes."""
+    p = _open(project_dir)
+    rows = p.set_chords(edits)
+    return "updated: " + ", ".join(f"bar {r['bar']} = {r['chord']}" for r in rows)
+
+
+@tool
+def render(project_dir: str, style: str | None = None, keys_program: int | None = None,
+           bass_program: int | None = None, backing_gain_db: float | None = None,
+           count_in: bool | None = None, tuning_cents: float | None = None, stems: bool = False) -> str:
+    """Write the MIDI backing and render audio: <name>_backing.mid (Bass/Keys/Drums + tempo map that follows
+    the recording), _backing.wav, _mix.wav (recording + backing), _split.wav (left recording / right backing).
+    style: basic | sparse | driving. keys_program / bass_program: General MIDI program numbers
+    (keys 0 piano, 4 e-piano, 48 strings; bass 32 acoustic, 33 finger, 34 pick). tuning_cents: detune
+    bass/keys; by default the backing matches the recording's measured tuning (pass 0 for A440).
+    stems: also one wav per instrument. After rendering, ask the user to listen to the split file."""
+    p = _open(project_dir)
+    changes = {k: v for k, v in dict(style=style, keys_program=keys_program, bass_program=bass_program,
+                                     backing_gain_db=backing_gain_db, count_in=count_in,
+                                     tuning_cents=tuning_cents).items() if v is not None}
+    if style is not None and style not in STYLES:
+        raise ValueError(f"style must be one of {sorted(STYLES)}")
+    p.update(**changes)
+    paths = p.render(stems=stems)
+    return "\n".join(f"{k}: {v}" for k, v in paths.items()) + f"\nbacking tuned {p.backing_tuning():+.1f} cents"
+
+
+@tool
+def project_info(project_dir: str) -> str:
+    """Current settings and files of a project."""
+    p = _open(project_dir)
+    files = sorted(f.name for f in p.dir.iterdir() if f.is_file())
+    return json.dumps({"meta": p.meta, "settings": p.settings.__dict__, "files": files}, indent=1, default=str)
+
+
+# ── stems, preprocessing, frequency analysis ──────────────────────────────────
+
+def _audio_path(audio: str) -> "pathlib.Path":
+    import pathlib
+
+    from .audio import download, is_url
+
+    path = download(audio, pathlib.Path(".")).resolve() if is_url(audio) else pathlib.Path(audio).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"not found: {path}")
+    return path
+
+
+@tool
+def separate_stems(audio: str, out_dir: str | None = None, stem: str | None = None, model: str | None = None,
+                   format: str = "wav", device: str = "cpu", project_dir: str | None = None,
+                   use_stem: str | None = None) -> str:
+    """Split a recording into stems with Demucs (cached; first run downloads the model).
+
+    stem: only this stem + 'no_<stem>' (the rest of the song), e.g. 'guitar', 'piano', 'vocals', 'bass',
+          'drums'. Without it: all stems of the model (htdemucs_6s: drums, bass, other, vocals, guitar, piano).
+    model: htdemucs_6s (default; has guitar/piano), htdemucs_ft (best 4-stem, slower), htdemucs, mdx_extra.
+    format: wav | flac | mp3. device: cpu | mps | cuda. Takes ~1-3 min per 4-min song on a laptop CPU.
+    project_dir + use_stem: make that stem the project's audio (detection re-runs on it).
+    """
+    import pathlib
+
+    import soundfile as sf
+
+    from .separate import DEFAULT_MODEL, model_for, separate
+
+    src = _audio_path(audio)
+    out = pathlib.Path(out_dir).expanduser().resolve() if out_dir else (
+        _open(project_dir).dir / "stems" if project_dir else src.parent / f"{src.stem.replace(' ', '_')}_stems")
+    paths = separate(src, out, model or (model_for(stem) if stem else DEFAULT_MODEL), device,
+                     two_stems=stem, fmt=format, prefix=f"{src.stem.replace(' ', '_')}_", log=_log)
+    lines = [f"stems in {out}:"]
+    for name, path in paths.items():
+        try:
+            x, sr = sf.read(path, always_2d=True)
+            lvl = 20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-12)
+            lines.append(f"- {name}: {path}  ({len(x) / sr:.1f}s, RMS {lvl:.1f} dBFS)")
+        except Exception:
+            lines.append(f"- {name}: {path}")
+    if project_dir and use_stem:
+        if use_stem not in paths:
+            raise ValueError(f"no stem {use_stem!r}; have {sorted(paths)}")
+        _open(project_dir).set_source(paths[use_stem], f"stem '{use_stem}' of {src.name}")
+        lines.append(f"project {project_dir} now uses the {use_stem} stem (detection re-runs on next call)")
+    lines.append("Very quiet stems (RMS below about -45 dBFS) are mostly bleed: the instrument is not really there.")
+    return "\n".join(lines)
+
+
+@tool
+def audio_info(audio: str) -> str:
+    """Inspect an audio file with ffprobe/FFmpeg: format, duration, sample rate, channels, loudness
+    (EBU R128 integrated LUFS, true peak, loudness range), sample peak, mean level, clipping risk."""
+    from .preprocess import info
+
+    return json.dumps(info(_audio_path(audio)), indent=1)
+
+
+@tool
+def preprocess_audio(audio: str, output: str | None = None, start_s: float | None = None,
+                     duration_s: float | None = None, mono: bool = False, sample_rate: int | None = None,
+                     highpass_hz: float | None = None, lowpass_hz: float | None = None, denoise: bool = False,
+                     gain_db: float | None = None, pitch_cents: float | None = None, tempo: float | None = None,
+                     normalize: str | None = None, target_lufs: float = -16.0, fade_in_s: float | None = None,
+                     fade_out_s: float | None = None, project_dir: str | None = None) -> str:
+    """Preprocess audio with FFmpeg in one pass and report the result (audio_info of the output).
+
+    start_s/duration_s: trim. mono / sample_rate: convert. highpass_hz/lowpass_hz: filter (e.g. highpass 70 to
+    remove rumble). denoise: FFT denoiser (hiss/hum). gain_db: level. normalize: 'loudness' (EBU R128 to
+    target_lufs) or 'peak' (-1 dBFS). pitch_cents: shift pitch, keep tempo (e.g. +25 when frequency_analysis
+    says the instrument is tuned 25 cents flat; helps chord recognition). tempo: speed factor, keeps pitch.
+    fade_in_s/fade_out_s: fades. output: path (.wav/.flac/.mp3; default <name>_pre.wav next to the input).
+    project_dir: use the result as the project's audio (detection re-runs). Note: trimming or tempo changes
+    move the timing, so the backing then follows the processed file, not the original.
+    """
+    import pathlib
+
+    from .preprocess import preprocess
+
+    src = _audio_path(audio)
+    dst = pathlib.Path(output).expanduser().resolve() if output else src.with_name(f"{src.stem.replace(' ', '_')}_pre.wav")
+    res = preprocess(src, dst, start_s=start_s, duration_s=duration_s, mono=mono, sample_rate=sample_rate,
+                     highpass_hz=highpass_hz, lowpass_hz=lowpass_hz, denoise=denoise, gain_db=gain_db,
+                     pitch_cents=pitch_cents, tempo=tempo, normalize=normalize, target_lufs=target_lufs,
+                     fade_in_s=fade_in_s, fade_out_s=fade_out_s)
+    if project_dir:
+        _open(project_dir).set_source(dst, "preprocessed: " + (", ".join(res["filters"]) or "converted"))
+        res["project"] = f"{project_dir} now uses {dst.name} (detection re-runs on next call)"
+    return json.dumps(res, indent=1)
+
+
+@tool
+def set_source(project_dir: str, audio: str) -> str:
+    """Make a project use another audio file (e.g. a stem or a preprocessed version of the recording).
+    Detection re-runs on the next call; the mix will use this file."""
+    p = _open(project_dir)
+    p.set_source(_audio_path(audio), "set_source")
+    p.analyze()
+    p.chart(redetect=True)
+    return _summary(p)
+
+
+@tool
+def frequency_analysis(audio: str | None = None, project_dir: str | None = None, start_s: float = 0.0,
+                       end_s: float = 0.0, fft_size: int = 8192, max_peaks: int = 10) -> str:
+    """Spectrum analysis in native C (compiled with clang -O3 on first use) of a file or a project's audio,
+    between start_s and end_s (0 = to the end): tuning offset in cents vs A440, strongest spectral peaks with
+    note names, energy per band (sub ... brilliance, dB), spectral centroid / rolloff / flatness, and the
+    pitch-class profile (full range and bass range). Use it to check tuning, which notes really sound in a
+    passage (e.g. is there an F or an F#?), how bright or muddy a recording is, or whether a stem is empty."""
+    from . import freq
+    from .audio import decode
+
+    if bool(audio) == bool(project_dir):
+        raise ValueError("give either audio or project_dir")
+    sr = 22050
+    if project_dir:
+        y = _open(project_dir).audio()
+    else:
+        y = decode(_audio_path(audio), sr, 1)[:, 0]
+    a, b = int(start_s * sr), int(end_s * sr) if end_s else len(y)
+    seg = y[max(0, a):max(a + 1, b)]
+    if len(seg) < 1024:
+        raise ValueError("segment too short (need at least ~0.05 s)")
+    r = freq.analyze(seg, sr, fft_size, max_peaks)
+    lines = [f"segment {start_s:.2f}-{(b / sr):.2f}s, fft {fft_size} at {sr} Hz (native C, {freq.library_path().name})",
+             f"tuning: {r['tuning_cents']:+.1f} cents vs A440 equal temperament",
+             f"centroid {r['centroid_hz']} Hz, rolloff(85%) {r['rolloff85_hz']} Hz, flatness {r['flatness']}",
+             "bands dB: " + ", ".join(f"{k} {v}" for k, v in r["bands_db"].items()),
+             "pitch classes (60-2000 Hz): " + freq.top_notes(r["pitch_classes"], 6),
+             "bass pitch classes (30-260 Hz): " + freq.top_notes(r["bass_pitch_classes"], 3),
+             "peaks: " + ", ".join(f"{q['note']} ({q['hz']} Hz, {q['db']} dB)" for q in r["peaks"])]
+    return "\n".join(lines)
+
+
+@tool
+def pitch_classes(project_dir: str, first_bar: int = 1, last_bar: int = 8) -> str:
+    """Which notes sound in each bar (native C spectrum, tuning-corrected), next to the chart chord:
+    chord tones that are missing and strong notes outside the chord. Evidence for chord review, e.g. F vs Dm
+    (look for C vs D), a power chord (no third), a sus chord, or a wrong bass note."""
+    from . import freq
+    from .arrange import bar_groups
+    from .chords import NOTE_NAMES, QUALITIES, parse_cell
+
+    p = _open(project_dir)
+    lay, rows, y, sr = p.layout(), p.chart(), p.audio(), 22050
+    tune = freq.analyze(y, sr)["tuning_cents"]
+    out = [f"tuning {tune:+.1f} cents (corrected); values: amplitude per pitch class, strongest = 1.00",
+           "bar | chord | notes heard | bass | missing chord tones | strong non-chord notes"]
+    for k in range(max(0, first_bar - 1), min(len(rows), last_bar)):
+        r = rows[k]
+        a, b = int(lay.bar_start_s(k) * sr), int(lay.bar_end_s(k) * sr)
+        mag = freq.avg_spectrum(y[a:max(a + 2048, b)], 8192, 2048)
+        full, bass = freq.chroma(mag, sr, 8192, 60, 2000, tune), freq.chroma(mag, sr, 8192, 30, 260, tune)
+        tones = set()
+        for ch in parse_cell(r["chord"], len(bar_groups(lay.grouping, lay.bars[k][1]))):
+            if ch:
+                tones |= {(ch.root + i) % 12 for i in QUALITIES[ch.quality]}
+                tones.add(ch.bass_pc)
+        missing = [NOTE_NAMES[t] for t in sorted(tones) if full[t] < 0.3]
+        extra = [NOTE_NAMES[i] for i in range(12) if i not in tones and full[i] >= 0.6]
+        notes = freq.top_notes({NOTE_NAMES[i]: float(v) for i, v in enumerate(full)}, 5)
+        bnote = freq.top_notes({NOTE_NAMES[i]: float(v) for i, v in enumerate(bass)}, 1)
+        out.append(f"{r['bar']} | {r['chord']} | {notes} | {bnote} | {' '.join(missing) or '-'} | {' '.join(extra) or '-'}")
+    return "\n".join(out)
+
+
+def main() -> None:
+    mcp.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

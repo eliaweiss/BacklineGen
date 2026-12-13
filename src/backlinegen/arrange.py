@@ -44,7 +44,32 @@ KICK, HAT, CRASH = 36, 42, 49
 
 
 def group_starts(grouping: list[int]) -> list[int]:
-    return list(np.cumsum([0] + grouping[:-1]))
+    return [int(x) for x in np.cumsum([0] + list(grouping[:-1]))]
+
+
+def bar_groups(grouping: list[int], length: int) -> list[int]:
+    """Beat groups for a bar of `length` beats in a meter with `grouping`.
+
+    Regular bars use the grouping as is. Shorter bars (re-sync points) keep its
+    first groups and cut the last one; longer bars add groups of 2 or 3.
+    """
+    n = sum(grouping)
+    if length == n:
+        return list(grouping)
+    if length < n:
+        out, acc = [], 0
+        for g in grouping:
+            if acc >= length:
+                break
+            out.append(min(g, length - acc))
+            acc += out[-1]
+        return out
+    out, extra = list(grouping), length - n
+    while extra > 0:
+        g = extra if extra <= 3 else 2
+        out.append(g)
+        extra -= g
+    return out
 
 
 def bass_pitch(pc: int) -> int:
@@ -76,16 +101,14 @@ def keys_voicing(ch: Chord, prev: list[int] | None) -> list[int]:
     return min(cands, key=lambda v: abs(np.mean(v) - KEYS_CENTER))
 
 
-def arrange(chords: list[list[Chord | None]], bar_beat0: list[int], grouping: list[int], style: Style,
+def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]], style: Style,
             count_in: bool = True, seed: int = 0, humanize: int = 6) -> list[Note]:
     """chords[k][i] is the chord of beat group i in bar k (None = no chord).
 
-    Bar k starts at grid beat bar_beat0[k]. A bar with the same chord in every
-    group is a one-chord bar; otherwise the bass and keys change with the groups.
+    bars[k] = (grid beat where bar k starts, its beat groups). A bar with the same
+    chord in every group is a one-chord bar; otherwise bass and keys change with the groups.
     """
     rng = np.random.default_rng(seed)
-    n = sum(grouping)
-    starts = group_starts(grouping)
     notes: list[Note] = []
     prev_voicing = None
     was_silent = True
@@ -96,7 +119,9 @@ def arrange(chords: list[list[Chord | None]], bar_beat0: list[int], grouping: li
     def add(track, pitch, b0, pos, length, v):
         notes.append(Note(track, pitch, b0 + pos, b0 + pos + length, vel(v)))
 
-    for gcs, b0 in zip(chords, bar_beat0):
+    for gcs, (b0, grouping) in zip(chords, bars):
+        n = sum(grouping)
+        starts = group_starts(grouping)
         if all(c is None for c in gcs):
             if count_in and style.drums != "none":
                 for k in range(n):
