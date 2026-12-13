@@ -100,3 +100,44 @@ def test_downbeat_anchors_recount_beats(tmp_path):
         assert round(t, 2) in starts  # every true downbeat between the anchors is a bar line
     assert any(length != 4 for _, length in lay.bars)  # the odd bar was absorbed
     assert "anchors" in lay.phase_method
+
+
+def test_auto_reload_retries_after_a_failed_reload(tmp_path, monkeypatch):
+    import importlib
+    import os
+
+    import pytest
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from backlinegen import server
+
+    f = tmp_path / "chords.py"
+    f.write_text("x = 1\n")
+    monkeypatch.setattr(server, "_PKG_DIR", tmp_path)
+    monkeypatch.setattr(server, "_RELOAD_ORDER", ["chords"])
+    monkeypatch.setattr(server, "_mtimes", server._snapshot())
+    calls = []
+
+    def bump():
+        st = f.stat()
+        os.utime(f, (st.st_atime, st.st_mtime + 10))
+
+    def broken(mod):
+        calls.append("fail")
+        raise SyntaxError("typo")
+
+    def ok(mod):
+        calls.append("ok")
+        return mod
+
+    server._maybe_reload()
+    assert calls == []                     # nothing changed: no reload
+    bump()
+    monkeypatch.setattr(importlib, "reload", broken)
+    with pytest.raises(ToolError):
+        server._maybe_reload()             # the edit has an error: the call says so
+    monkeypatch.setattr(importlib, "reload", ok)
+    server._maybe_reload()                 # same files, error fixed: tries again
+    assert calls == ["fail", "ok"]
+    server._maybe_reload()                 # loaded: no more reloads until the next edit
+    assert calls == ["fail", "ok"]

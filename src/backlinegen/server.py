@@ -56,6 +56,8 @@ def _snapshot() -> dict[str, float]:
     return out
 
 
+_mtimes = _snapshot()  # at start-up, so an edit before the first tool call is seen too
+
 def _maybe_reload() -> None:
     """Reload the package's modules when any of their files changed since the last check."""
     global _mtimes, STYLES, parse_harte, Project, chart_text
@@ -68,16 +70,16 @@ def _maybe_reload() -> None:
     import importlib
 
     changed = [n for n in now if now[n] != _mtimes.get(n)]
-    _mtimes = now
     try:
         for name in _RELOAD_ORDER:
             mod = sys.modules.get(f"{__package__}.{name}")
             if mod is not None:
                 importlib.reload(mod)
     except Exception as e:  # a syntax error in an edit: keep serving, say why
-        _mtimes = {}
+        # _mtimes keeps the last good snapshot, so the next call tries again (and loads the fix)
         print(f"[backlinegen] reload failed ({', '.join(changed)}): {e}", file=sys.stderr, flush=True)
         raise ToolError(f"code reload failed after editing {', '.join(changed)}: {type(e).__name__}: {e}") from e
+    _mtimes = now
     from . import arrange, chords, project
 
     STYLES, parse_harte = arrange.STYLES, chords.parse_harte
