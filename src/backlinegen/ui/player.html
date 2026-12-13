@@ -66,6 +66,7 @@
   .lane .val { font-variant-numeric: tabular-nums; font-size: 12px; text-align: right; color: var(--muted); }
   .lane .lr { font-size: 11px; color: var(--muted); text-align: center; }
   .lane.off .name, .lane.off .dot { opacity: 0.35; }
+  #mixerBtn.changed::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #ffb547; margin-left: 2px; }
   /* full page (browser tab / standalone file) */
   body.page { min-height: 100vh; padding: clamp(16px, 4vw, 48px);
     background: radial-gradient(circle at 18% 8%, rgba(124, 83, 255, 0.22), transparent 36%),
@@ -124,6 +125,9 @@
       <button id="selClear" title="Clear the selection">Clear</button>
     </div>
     <div class="spacer"></div>
+    <button id="mixerBtn" title="Show the mixer (volume, mute, solo, pan per track)" hidden>
+      <svg viewBox="0 0 24 24"><path d="M5 3h2v6h2v2H3V9h2V3zm0 10h2v8H5v-8zm6-10h2v12h2v2H9v-2h2V3zm0 16h2v2h-2v-2zm6-16h2v4h2v2h-6V7h2V3zm0 8h2v10h-2V11z"/></svg>Mixer
+    </button>
     <button id="bars" class="on" title="Show bar lines and chords" hidden>Bars</button>
   </div>
   <div class="mixer" id="mixer" hidden>
@@ -278,7 +282,8 @@
   }
   function setupMixer(data) {
     const n = data.peaks ? data.peaks.length : 0;
-    $("mixer").hidden = n < 2;
+    $("mixerBtn").hidden = n < 2;  // the panel itself stays closed until the button is pressed
+    showMixer(false);
     M.lanes = [];
     if (n < 2) return;
     const pans = data.lane_pan || [];
@@ -354,6 +359,8 @@
         L.row.classList.toggle("off", !laneAudible(i));
       }
     });
+    const changed = M.lanes.some((L) => L.mute || L.solo || Math.abs(L.vol - 1) > 0.005 || Math.abs(L.pan - L.defPan) > 0.005);
+    $("mixerBtn").classList.toggle("changed", changed);
     S.base = null; draw();
   }
   $("mixCenter").onclick = () => { M.lanes.forEach((L) => { L.pan = 0; }); applyMix(); };
@@ -421,6 +428,7 @@
     if (S.sel) q.push(`sel=${S.sel.start.toFixed(2)},${S.sel.end.toFixed(2)}`);
     if (!S.showBars) q.push("bars=0");
     if (M.lanes.length > 1) q.push(`mix=${mixFragment()}`);
+    if (S.mixerOpen) q.push("mixer=1");
     return "#" + q.join("&");
   }
   function applyFragment(hash) {
@@ -429,6 +437,7 @@
     if (q.has("loop")) { S.loop = q.get("loop") !== "0"; $("loop").classList.toggle("on", S.loop); }
     if (q.get("bars") === "0") { S.showBars = false; $("bars").classList.remove("on"); S.base = null; }
     if (q.has("mix")) applyMixFragment(q.get("mix"));
+    if (q.get("mixer") === "1") showMixer(true);
     if (q.has("sel")) { const [a, b] = q.get("sel").split(",").map(Number); if (isFinite(a) && isFinite(b)) setSel(a, b); }
     if (q.has("t")) {
       const t = +q.get("t");
@@ -493,6 +502,13 @@
   $("toSel").onclick = () => S.sel && seek(S.sel.start);
   $("selClear").onclick = () => setSel(null, null);
   $("loop").onclick = () => { S.loop = !S.loop; $("loop").classList.toggle("on", S.loop); };
+  function showMixer(open) {
+    S.mixerOpen = !!open && M.lanes.length > 1;
+    $("mixer").hidden = !S.mixerOpen;
+    $("mixerBtn").classList.toggle("on", S.mixerOpen);
+    $("mixerBtn").title = S.mixerOpen ? "Hide the mixer" : "Show the mixer (volume, mute, solo, pan per track)";
+  }
+  $("mixerBtn").onclick = () => showMixer(!S.mixerOpen);
   $("bars").onclick = () => { S.showBars = !S.showBars; $("bars").classList.toggle("on", S.showBars); S.base = null; draw(); };
 
   // waveform: click = seek, drag = select, drag an edge = adjust

@@ -61,8 +61,8 @@ def _fmt(t: float) -> str:
     "Show an interactive audio player card: waveform, play/pause, +-5 s, drag to select a section and loop it, "
     "speed 25-200 % without pitch change, bar lines with chords. Plays a file (audio=...) or a project's "
     "rendered audio (project_dir=..., which = mix | split | backing | source | bass | keys | drums; renders "
-    "first if needed). split shows two lanes, the recording and the backing, with a mixer (volume, mute, solo, "
-    "pan per lane). start_s/end_s preselect a "
+    "first if needed). split shows two lanes, the recording and the backing, with a mixer behind a Mixer button "
+    "(volume, mute, solo, pan per lane). start_s/end_s preselect a "
     "section, speed sets the initial speed (0.25-2.0). Hosts without MCP App cards get a standalone HTML "
     "player file instead (open_in_browser=true opens it)."))
 @_wrap
