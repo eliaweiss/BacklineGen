@@ -12,6 +12,7 @@
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }  /* button { display: inline-flex } would override it */
   html, body { margin: 0; background: transparent; color: var(--text); }
   body { padding: 0; }
   .card {
@@ -49,6 +50,30 @@
   .speedval { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 44px; text-align: right; }
   .spacer { flex: 1; }
   .hint { color: var(--muted); font-size: 11px; margin-top: 8px; }
+  .mixer { margin-top: 10px; border: 1px solid var(--line); border-radius: 12px; background: rgba(17, 22, 58, 0.6); padding: 8px 10px; }
+  .mixer-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .mixer-head .label { font-weight: 600; color: var(--text); font-size: 12.5px; }
+  .mixer-head .spacer { flex: 1; }
+  .lane { display: grid; grid-template-columns: 14px minmax(70px, 110px) auto auto minmax(120px, 1fr) 48px 22px minmax(70px, 120px) 22px;
+          align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid rgba(139, 157, 255, 0.08); }
+  .lane:first-of-type { border-top: 0; }
+  .lane .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .lane .name { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lane button.ms { width: 28px; height: 26px; padding: 0; justify-content: center; font-weight: 700; font-size: 12px; }
+  .lane button.ms.mute.on { background: rgba(255, 99, 132, 0.28); border-color: rgba(255, 99, 132, 0.75); }
+  .lane button.ms.solo.on { background: rgba(255, 196, 0, 0.25); border-color: rgba(255, 196, 0, 0.75); color: #ffe08a; }
+  .lane input[type=range] { width: 100%; }
+  .lane .val { font-variant-numeric: tabular-nums; font-size: 12px; text-align: right; color: var(--muted); }
+  .lane .lr { font-size: 11px; color: var(--muted); text-align: center; }
+  .lane.off .name, .lane.off .dot { opacity: 0.35; }
+  /* full page (browser tab / standalone file) */
+  body.page { min-height: 100vh; padding: clamp(16px, 4vw, 48px);
+    background: radial-gradient(circle at 18% 8%, rgba(124, 83, 255, 0.22), transparent 36%),
+                radial-gradient(circle at 86% 30%, rgba(35, 214, 255, 0.14), transparent 36%),
+                linear-gradient(160deg, #07091a 0%, #0a0e26 48%, #050818 100%); }
+  body.page .card { max-width: 1180px; margin: 0 auto; padding: 20px 22px 16px; }
+  body.page canvas { height: 240px; }
+  body.page .title { font-size: 18px; }
   .status { color: var(--muted); font-size: 13px; padding: 40px 0; text-align: center; }
   svg { width: 16px; height: 16px; fill: currentColor; }
   .play svg { width: 20px; height: 20px; }
@@ -60,6 +85,9 @@
     <div class="icon"><svg viewBox="0 0 24 24"><path d="M9 3v10.6A4 4 0 1 0 11 17V7h6V3H9z"/></svg></div>
     <div class="titles"><div class="title" id="title">Loading…</div><div class="sub" id="sub"></div></div>
     <div class="chip" id="chip" hidden></div>
+    <button id="tab" title="Open this player in a separate browser tab (keeps position, selection and speed)" hidden>
+      <svg viewBox="0 0 24 24"><path d="M14 3h7v7h-2V6.4l-9.3 9.3-1.4-1.4L17.6 5H14V3zM5 5h6v2H5v12h12v-6h2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>Open in tab
+    </button>
   </header>
   <div class="wave-wrap" id="waveWrap">
     <canvas id="wave"></canvas>
@@ -67,6 +95,7 @@
   </div>
   <div class="status" id="status" hidden></div>
   <div class="row">
+    <button id="toStart" title="Jump to the start of the song (Home or 0)"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
     <button id="back" title="Back 5 s (←)"><svg viewBox="0 0 24 24"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z"/></svg>5s</button>
     <button id="play" class="play" title="Play / pause (Space)" disabled>
       <svg id="icPlay" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
@@ -97,7 +126,18 @@
     <div class="spacer"></div>
     <button id="bars" class="on" title="Show bar lines and chords" hidden>Bars</button>
   </div>
-  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed</div>
+  <div class="mixer" id="mixer" hidden>
+    <div class="mixer-head">
+      <span class="label">Mixer</span>
+      <span class="label" style="font-weight:400;color:var(--muted)">volume · mute · solo · pan</span>
+      <span class="spacer"></span>
+      <button id="mixCenter" title="Put every track in the centre (normal listening)">Pan: centre</button>
+      <button id="mixSplit" title="Recording left, backing right (check timing ear by ear)">Pan: L / R</button>
+      <button id="mixReset" title="Reset volumes, mutes and solos">Reset</button>
+    </div>
+    <div id="lanes"></div>
+  </div>
+  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · Home/0 song start · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed</div>
 </div>
 
 <script id="bg-data" type="application/json">/*__BACKLINEGEN_DATA__*/null</script>
@@ -110,6 +150,14 @@
   audio.preservesPitch = true; audio.mozPreservesPitch = true; audio.webkitPreservesPitch = true;
   const canvas = $("wave"), ctx = canvas.getContext("2d");
   const S = { data: null, sel: null, loop: true, showBars: true, drag: null, raf: 0, base: null, dpr: 1, speed: 100 };
+  let hostCaps = {};
+  let request = () => Promise.reject(new Error("no host"));
+  const inFrame = window.top !== window;
+  const LANE_COLORS = ["#a875ff", "#23d6ff", "#4fd18b", "#ffb547", "#ff6b8b", "#7c9cff"];
+  // Mixer: per-lane gain + pan on the channels of the media element (Web Audio). preservesPitch still applies.
+  const M = { ctx: null, lanes: [], failed: false };
+  window.__backlinegen = { M, audio };  // for debugging / tests
+  if (!inFrame) document.body.classList.add("page");
 
   // ── formatting ──────────────────────────────────────────────────────────
   const fmt = (t) => {
@@ -143,6 +191,7 @@
     grad.addColorStop(0, "#a875ff"); grad.addColorStop(0.45, "#7c5cff"); grad.addColorStop(0.65, "#4f7cff"); grad.addColorStop(1, "#23d6ff");
     for (let l = 0; l < lanes; l++) {
       const p = d.peaks[l], mid = top + laneH * (l + 0.5), amp = laneH / 2 * 0.92;
+      c.globalAlpha = laneAudible(l) ? 1 : 0.22;
       c.fillStyle = grad;
       for (let x = 0; x < W; x++) {
         const i0 = Math.floor(x / W * p.length), i1 = Math.max(i0 + 1, Math.floor((x + 1) / W * p.length));
@@ -157,8 +206,10 @@
         c.fillStyle = "rgba(5,8,24,0.75)"; c.fillRect(x - 5 * dpr, y, tw + 10 * dpr, 15 * dpr);
         c.fillStyle = "rgba(244,247,255,0.8)"; c.fillText(t, x, y + 11 * dpr);
       }
+      c.globalAlpha = 1;
       if (l > 0) { c.fillStyle = "rgba(139,157,255,0.18)"; c.fillRect(0, top + laneH * l, W, dpr); }
     }
+    c.globalAlpha = 1;
     // bar lines + chord labels
     if (S.showBars && d && d.markers && d.markers.length && dur() > 0) {
       let lastLabelX = -1e9;
@@ -218,6 +269,110 @@
     phl.style.left = `${Math.min(canvas.clientWidth - 28, Math.max(28, px / dpr))}px`;
   }
 
+  // ── mixer ───────────────────────────────────────────────────────────────
+  function laneAudible(l) {
+    const L = M.lanes[l];
+    if (!L) return true;
+    const anySolo = M.lanes.some((x) => x.solo);
+    return !L.mute && (!anySolo || L.solo) && L.vol > 0;
+  }
+  function setupMixer(data) {
+    const n = data.peaks ? data.peaks.length : 0;
+    $("mixer").hidden = n < 2;
+    M.lanes = [];
+    if (n < 2) return;
+    const pans = data.lane_pan || [];
+    for (let i = 0; i < n; i++) {
+      M.lanes.push({ name: (data.lane_labels && data.lane_labels[i]) || `Track ${i + 1}`, vol: 1, pan: pans[i] ?? 0,
+                     defPan: pans[i] ?? 0, mute: false, solo: false, gain: null, panner: null });
+    }
+    const box = $("lanes");
+    box.innerHTML = "";
+    M.lanes.forEach((L, i) => {
+      const row = document.createElement("div");
+      row.className = "lane";
+      row.innerHTML = `
+        <span class="dot" style="background:${LANE_COLORS[i % LANE_COLORS.length]}"></span>
+        <span class="name" title="${L.name}">${L.name}</span>
+        <button class="ms mute" title="Mute ${L.name}">M</button>
+        <button class="ms solo" title="Solo ${L.name}">S</button>
+        <input type="range" class="vol" min="0" max="150" step="1" value="100" aria-label="${L.name} volume">
+        <span class="val vv">100%</span>
+        <span class="lr">L</span>
+        <input type="range" class="pan" min="-100" max="100" step="5" value="${Math.round(L.pan * 100)}" aria-label="${L.name} pan">
+        <span class="lr">R</span>`;
+      row.querySelector(".mute").onclick = () => { L.mute = !L.mute; applyMix(); };
+      row.querySelector(".solo").onclick = () => { L.solo = !L.solo; applyMix(); };
+      row.querySelector(".vol").oninput = (e) => { L.vol = +e.target.value / 100; applyMix(); };
+      row.querySelector(".vol").ondblclick = () => { L.vol = 1; applyMix(); };
+      row.querySelector(".pan").oninput = (e) => { L.pan = +e.target.value / 100; applyMix(); };
+      row.querySelector(".pan").ondblclick = () => { L.pan = 0; applyMix(); };
+      row.querySelectorAll("button").forEach((b) => b.addEventListener("mouseup", () => b.blur()));
+      L.row = row;
+      box.appendChild(row);
+    });
+    applyMix();
+  }
+  function ensureGraph() {
+    // Created on the first user gesture (autoplay policy); afterwards all audio goes through it.
+    if (M.ctx || M.failed || M.lanes.length < 2) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AC();
+      const src = ctx.createMediaElementSource(audio);
+      const split = ctx.createChannelSplitter(M.lanes.length);
+      src.connect(split);
+      M.lanes.forEach((L, i) => {
+        L.gain = ctx.createGain();
+        L.panner = ctx.createStereoPanner();
+        split.connect(L.gain, i);
+        L.gain.connect(L.panner);
+        L.panner.connect(ctx.destination);
+      });
+      M.ctx = ctx;
+      applyMix();
+    } catch (e) {
+      M.failed = true;
+      status(`Mixer unavailable in this browser (${e.message || e}); playing the plain file.`);
+    }
+  }
+  function applyMix() {
+    const anySolo = M.lanes.some((x) => x.solo);
+    M.lanes.forEach((L, i) => {
+      const on = !L.mute && (!anySolo || L.solo);
+      if (M.ctx) {
+        const t = M.ctx.currentTime;
+        L.gain.gain.setTargetAtTime(on ? L.vol : 0, t, 0.015);
+        L.panner.pan.setTargetAtTime(L.pan, t, 0.015);
+      }
+      if (L.row) {
+        L.row.querySelector(".mute").classList.toggle("on", L.mute);
+        L.row.querySelector(".solo").classList.toggle("on", L.solo);
+        L.row.querySelector(".vol").value = Math.round(L.vol * 100);
+        L.row.querySelector(".vv").textContent = `${Math.round(L.vol * 100)}%`;
+        L.row.querySelector(".pan").value = Math.round(L.pan * 100);
+        L.row.classList.toggle("off", !laneAudible(i));
+      }
+    });
+    S.base = null; draw();
+  }
+  $("mixCenter").onclick = () => { M.lanes.forEach((L) => { L.pan = 0; }); applyMix(); };
+  $("mixSplit").onclick = () => { M.lanes.forEach((L, i) => { L.pan = M.lanes.length === 2 ? (i ? 1 : -1) : L.defPan; }); applyMix(); };
+  $("mixReset").onclick = () => { M.lanes.forEach((L) => { L.vol = 1; L.mute = false; L.solo = false; L.pan = L.defPan; }); applyMix(); };
+  function mixFragment() {  // "vol_pan_mute_solo" per lane, lanes separated by "."
+    return M.lanes.map((L) => [Math.round(L.vol * 100), Math.round(L.pan * 100), L.mute ? 1 : 0, L.solo ? 1 : 0].join("_")).join(".");
+  }
+  function applyMixFragment(v) {
+    (v || "").split(".").forEach((part, i) => {
+      const L = M.lanes[i]; if (!L) return;
+      const [vol, pan, mute, solo] = part.split("_").map(Number);
+      if (isFinite(vol)) L.vol = Math.max(0, Math.min(1.5, vol / 100));
+      if (isFinite(pan)) L.pan = Math.max(-1, Math.min(1, pan / 100));
+      L.mute = mute === 1; L.solo = solo === 1;
+    });
+    applyMix();
+  }
+
   // ── transport ───────────────────────────────────────────────────────────
   function tick() {
     if (S.sel && S.loop && !audio.paused && audio.currentTime >= S.sel.end - 0.01) audio.currentTime = S.sel.start;
@@ -233,6 +388,8 @@
     if (!audio.src) return;
     if (audio.paused) {
       if (S.sel && (audio.currentTime < S.sel.start || audio.currentTime >= S.sel.end - 0.02)) audio.currentTime = S.sel.start;
+      ensureGraph();
+      if (M.ctx && M.ctx.state === "suspended") M.ctx.resume();
       audio.play().catch((e) => status(`Playback blocked: ${e.message}`));
     } else audio.pause();
   }
@@ -257,6 +414,63 @@
     $("toSel").disabled = !S.sel; $("selClear").disabled = !S.sel;
     draw();
   }
+  // ── open in a separate tab ─────────────────────────────────────────────────
+  // The tab gets the current state in the URL fragment: #t=53.2&sel=50.6,65.9&speed=75&loop=1
+  function stateFragment() {
+    const q = [`t=${(audio.currentTime || 0).toFixed(2)}`, `speed=${S.speed}`, `loop=${S.loop ? 1 : 0}`];
+    if (S.sel) q.push(`sel=${S.sel.start.toFixed(2)},${S.sel.end.toFixed(2)}`);
+    if (!S.showBars) q.push("bars=0");
+    if (M.lanes.length > 1) q.push(`mix=${mixFragment()}`);
+    return "#" + q.join("&");
+  }
+  function applyFragment(hash) {
+    const q = new URLSearchParams((hash || "").replace(/^#/, ""));
+    if (q.has("speed")) setSpeed(+q.get("speed"));
+    if (q.has("loop")) { S.loop = q.get("loop") !== "0"; $("loop").classList.toggle("on", S.loop); }
+    if (q.get("bars") === "0") { S.showBars = false; $("bars").classList.remove("on"); S.base = null; }
+    if (q.has("mix")) applyMixFragment(q.get("mix"));
+    if (q.has("sel")) { const [a, b] = q.get("sel").split(",").map(Number); if (isFinite(a) && isFinite(b)) setSel(a, b); }
+    if (q.has("t")) {
+      const t = +q.get("t");
+      const go = () => seek(t);
+      if (audio.readyState >= 1) go(); else audio.addEventListener("loadedmetadata", go, { once: true });
+    }
+  }
+  async function openInTab() {
+    const d = S.data || {};
+    const frag = stateFragment();
+    const url = d.tab_url ? d.tab_url + frag : null;
+    audio.pause();
+    const tried = [];
+    if (url && hostCaps.openLinks) {
+      try {
+        const r = await request("ui/open-link", { url });
+        if (!(r && r.isError)) { status(""); flash("Opened in a new tab"); return; }
+        tried.push("host refused the link");
+      } catch (e) { tried.push(`host: ${e.message || e}`); }
+    }
+    if (hostCaps.serverTools && d.audio_token) {
+      try {
+        const r = await request("tools/call", { name: "player_open_tab", arguments: { token: d.audio_token, fragment: frag } });
+        if (!(r && r.isError)) { flash("Opened in your browser"); return; }
+        tried.push("server could not open a browser");
+      } catch (e) { tried.push(`server: ${e.message || e}`); }
+    }
+    if (url) {
+      const w = window.open(url, "_blank");
+      if (w) { flash("Opened in a new tab"); return; }
+    }
+    status(url ? `Could not open a tab (${tried.join("; ") || "popup blocked"}). Open it yourself: ${url}`
+               : "This player has no tab link (the server could not start its local web page).");
+  }
+  let flashTimer = 0;
+  function flash(msg) {
+    const c = $("chip"); const prevHidden = c.hidden, prev = c.textContent;
+    c.hidden = false; c.textContent = msg; clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => { c.textContent = prev; c.hidden = prevHidden; setSpeed(S.speed); }, 2200);
+  }
+  $("tab").onclick = openInTab;
+
   audio.addEventListener("play", () => { setPlayingUI(); if (!S.raf) S.raf = requestAnimationFrame(tick); });
   audio.addEventListener("pause", () => { setPlayingUI(); draw(); });
   audio.addEventListener("ended", () => { setPlayingUI(); draw(); });
@@ -267,6 +481,7 @@
   audio.addEventListener("error", () => status("Could not load the audio."));
 
   $("play").onclick = togglePlay;
+  $("toStart").onclick = () => seek(0);
   $("back").onclick = () => seek(audio.currentTime - 5);
   $("fwd").onclick = () => seek(audio.currentTime + 5);
   $("speed").oninput = (e) => setSpeed(+e.target.value);
@@ -315,6 +530,7 @@
     if (e.target.tagName === "INPUT" && e.key !== " ") return;
     const k = e.key;
     if (k === " ") { e.preventDefault(); if (!e.repeat) togglePlay(); }
+    else if (k === "Home" || k === "0") { e.preventDefault(); seek(0); }
     else if (k === "ArrowLeft") seek(audio.currentTime - 5);
     else if (k === "ArrowRight") seek(audio.currentTime + 5);
     else if (k === "[") $("selStart").click();
@@ -335,15 +551,23 @@
   function load(data, src) {
     S.data = data;
     $("title").textContent = data.title || "Audio";
+    if (!inFrame) document.title = `${data.title || "Audio"} · BacklineGen player`;
     $("sub").textContent = data.subtitle || "";
     $("dur").textContent = fmt(data.duration || 0);
     $("bars").hidden = !(data.markers && data.markers.length);
     setSpeed(Math.round((data.speed || 1) * 100));
     S.base = null; layout();
     if (data.selection) setSel(data.selection[0], data.selection[1]); else setSel(null, null);
+    $("tab").hidden = !(inFrame && (data.tab_url || data.audio_token));
+    setupMixer(data);
+    if (!inFrame && location.hash) applyFragment(location.hash);
     if (src) {
-      audio.src = src;
-      if (data.selection) audio.addEventListener("loadedmetadata", () => seek(data.selection[0]), { once: true });
+      if (src.startsWith("data:") && M.lanes.length > 1) {
+        fetch(src).then((r) => r.blob()).then((b) => { audio.src = URL.createObjectURL(b); })
+          .catch(() => { audio.src = src; });
+      } else audio.src = src;
+      if (data.selection && !(!inFrame && /[#&]t=/.test(location.hash)))
+        audio.addEventListener("loadedmetadata", () => seek(data.selection[0]), { once: true });
       status("");
     } else status("Audio data missing.");
   }
@@ -356,11 +580,10 @@
   let nextId = 1;
   const pending = new Map();
   const send = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
-  const request = (method, params) => new Promise((resolve, reject) => {
+  request = (method, params) => new Promise((resolve, reject) => {
     const id = nextId++; pending.set(id, { resolve, reject }); send({ id, method, params });
   });
   const notify = (method, params) => send({ method, params });
-  let hostCaps = {};
   async function onToolResult(res) {
     const data = res && res.structuredContent;
     if (!data) { status((res && res.content && res.content[0] && res.content[0].text) || "No player data."); return; }

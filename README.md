@@ -115,8 +115,8 @@ Tools:
 |---|---|
 | Backing track | `analyze`, `diagnose`, `chart`, `chord_timeline`, `beats`, `set_timing` (meter, phase, chord rate, `resync`, downbeat `anchors`), `set_chords`, `render`, `project_info` |
 | Stem separation (Demucs) | `separate_stems` (all stems or one stem + the rest; can feed a stem into a project), `set_source` |
-| Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise, gain, loudness/peak normalise, pitch shift in cents, tempo, fades) |
-| Player card (MCP App) | `audio_player` - interactive card in hosts that support MCP Apps (waveform with bar lines and chords, play/pause, +-5 s, drag to select and loop a section, speed 25-200 % keeping pitch, two lanes for the split file); other clients get a standalone HTML player file |
+| Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise - fixed or learned from a noise sample of the file -, gain, loudness/peak normalise, pitch shift in cents, tempo, fades), `find_noise_sample` (quietest steady stretches as candidate noise samples, with a hiss / ringing notes / playing verdict) |
+| Player card (MCP App) | `audio_player` - interactive card in hosts that support MCP Apps (waveform with bar lines and chords, play/pause, +-5 s, drag to select and loop a section, speed 25-200 % keeping pitch, two lanes for the split file with a mixer (volume, mute, solo, pan per lane; Web Audio, so speed still keeps pitch), **Open in tab** to continue in a full browser tab with the same position/selection/speed - served by the MCP server on `127.0.0.1` under an unguessable token, opened via the host's `ui/open-link`, or by the server itself as a fallback); other clients get a standalone HTML player file |
 | Frequency analysis (native C, `clang -O3`) | `frequency_analysis` (tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes), `pitch_classes` (notes heard per bar vs the chart chord) |
 The first analysis of a song takes about a minute; if your MCP client times out, raise its tool
 timeout (Claude Code: `MCP_TOOL_TIMEOUT=600000`).
@@ -141,7 +141,7 @@ backlinegen song.mp3 --anchors none                 # clear anchors
 | MIDI | One MIDI beat per tracked beat; the tempo map changes every beat, so notes land at the exact recorded times | `midi.py` |
 | Audio | FluidSynth + GeneralUser GS, mixed with the recording; bass/keys detuned (pitch bend) to the recording's measured tuning | `render.py` |
 | Diagnosis | Grid confidence per section, downbeat evidence, home-chord landing positions (shift vs drift), chord decisions, suggested fixes | `diagnose.py` |
-| Preprocessing | FFmpeg filter chain in one pass; two-pass linear loudness normalisation | `preprocess.py` |
+| Preprocessing | FFmpeg filter chain in one pass; two-pass linear loudness normalisation; `afftdn` denoiser with its ~25 ms latency removed, optionally learning the noise profile from a sample placed in front of the audio and cut off afterwards | `preprocess.py` |
 | Frequency analysis | C (`native/freq.c`): radix-2 FFT, averaged Hann STFT, interpolated peaks, tuning estimate, band energy, pitch classes; built with `clang -O3`, loaded via ctypes, cached per source hash | `freq.py` |
 | Stems (optional) | [Demucs](https://github.com/adefossez/demucs) htdemucs_6s / htdemucs_ft source separation | `separate.py` |
 

@@ -65,6 +65,8 @@ def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "
     data = {
         "title": title, "subtitle": subtitle, "duration": round(dur, 3), "peaks": pk,
         "lane_labels": (lane_labels or [])[:lanes] if lanes > 1 else [],
+        # mixer default pans: a split file keeps its channels apart (recording left, backing right)
+        "lane_pan": [-1.0, 1.0] if lanes == 2 else [0.0] * lanes if lanes > 2 else [],
         "markers": markers or [], "speed": max(0.25, min(2.0, float(speed or 1.0))),
         "selection": [round(float(selection[0]), 3), round(float(selection[1]), 3)] if selection else None,
     }

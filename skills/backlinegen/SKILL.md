@@ -27,10 +27,11 @@ their recording, right = backing) at specific times, and to tell you how they co
 | `set_chords(project_dir, edits)` | fix chords per bar, e.g. `{"12": "Dm F", "13": "D5"}` |
 | `render(project_dir, style?, keys_program?, bass_program?, ...)` | write `.mid` + `_backing.wav`, `_mix.wav`, `_split.wav` |
 | `project_info(project_dir)` | current settings and files |
-| `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch); `which` = mix, split (two lanes: recording / backing), backing, source, bass, keys, drums |
+| `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch, **Open in tab** button that continues in a full browser tab); `which` = mix, split (two lanes: recording / backing, with a **mixer**: volume, mute, solo, pan per lane), backing, source, bass, keys, drums |
 | `separate_stems(audio, stem?, model?, project_dir?, use_stem?)` | split a full-band song with Demucs (guitar, piano, vocals, bass, drums, other); optionally make a stem the project's audio |
 | `audio_info(audio)` | ffprobe + loudness: format, duration, rate, channels, LUFS, true peak, clipping risk |
-| `preprocess_audio(audio, ..., project_dir?)` | one FFmpeg pass: trim, mono, resample, high/low-pass, denoise, gain, loudness/peak normalise, pitch shift (cents), tempo, fades |
+| `preprocess_audio(audio, ..., project_dir?)` | one FFmpeg pass: trim, mono, resample, high/low-pass, denoise (strength `denoise_db`, or learned from a noise sample `noise_start_s`/`noise_duration_s`), gain, loudness/peak normalise, pitch shift (cents), tempo, fades |
+| `find_noise_sample(audio or project_dir, min_duration_s?, count?)` | quietest steady stretches (candidate noise samples) with level, steadiness, flatness and a verdict (plain hiss vs ringing notes/hum vs playing) |
 | `set_source(project_dir, audio)` | point a project at another file (stem / preprocessed); detection re-runs |
 | `frequency_analysis(audio or project_dir, start_s?, end_s?)` | native C spectrum (clang -O3): tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes (full + bass) |
 | `pitch_classes(project_dir, first_bar, last_bar)` | which notes sound in each bar next to the chart chord: missing chord tones, strong non-chord notes, bass note |
@@ -52,6 +53,17 @@ If the tools are missing, the same engine is available as a CLI: `backlinegen so
      (below -30 LUFS), noisy, or very long. Then `preprocess_audio` (e.g. `normalize="loudness"`,
      `highpass_hz=70` for rumble, `denoise=true` for hiss/hum, `start_s`/`duration_s` to work on a
      section) with `project_dir=` to use the result.
+   - **Noise reduction from a sample** (when the user asks to remove hiss/noise, or it is clearly
+     audible): `find_noise_sample(audio)` lists the quietest stretches, e.g. before the first note
+     or after the last one has died away. Take the first candidate whose verdict is "good noise
+     sample" and pass its `sample_start_s`/`sample_duration_s` as
+     `preprocess_audio(audio, noise_start_s=..., noise_duration_s=..., project_dir=...)`. The times
+     are in that input file's own timeline. The denoiser learns that noise spectrum and removes it
+     from the whole file (timing is unchanged). Strength `denoise_db`: default 12, 20-30 for heavy
+     hiss; higher sounds watery. If no candidate is plain noise (ringing notes, hum, playing), say so
+     and use the plain `denoise=true` instead: a sample with music in it removes part of the music.
+     When it matters, let the user confirm the stretch is only hiss with `audio_player(audio,
+     start_s, end_s)`, and let them compare before/after.
 3. `analyze` with the meter if known (`meter="auto"` otherwise).
 4. `diagnose`. Read it fully (see "Reading the report").
 5. **Fix timing first**, in this order: meter -> downbeat (`phase`) -> drift (`anchors`) ->
@@ -63,7 +75,9 @@ If the tools are missing, the same engine is available as a CLI: `backlinegen so
    from the chart's bar times (it loops), and `speed=0.75` for fast passages. Ask concrete questions
    ("does the kick land on your 1 in this loop? does the bass change with you at bar 38?").
    Clients that cannot show cards (e.g. a terminal) get a standalone HTML player: pass
-   `open_in_browser=true` there, or give the user the path from the result.
+   `open_in_browser=true` there, or give the user the path from the result. The result also has a
+   local "Browser tab" URL (valid while the server runs) - the card's **Open in tab** button uses it,
+   keeping position, selection and speed.
 8. Iterate on their feedback. Style/instrument changes (`render(style=...)`) do not need re-analysis.
 
 Keep changes minimal and evidence-based. When evidence conflicts or is weak, ask the user instead

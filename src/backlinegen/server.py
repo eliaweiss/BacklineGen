@@ -61,7 +61,8 @@ def _fmt(t: float) -> str:
     "Show an interactive audio player card: waveform, play/pause, +-5 s, drag to select a section and loop it, "
     "speed 25-200 % without pitch change, bar lines with chords. Plays a file (audio=...) or a project's "
     "rendered audio (project_dir=..., which = mix | split | backing | source | bass | keys | drums; renders "
-    "first if needed). split shows two lanes: the recording and the backing. start_s/end_s preselect a "
+    "first if needed). split shows two lanes, the recording and the backing, with a mixer (volume, mute, solo, "
+    "pan per lane). start_s/end_s preselect a "
     "section, speed sets the initial speed (0.25-2.0). Hosts without MCP App cards get a standalone HTML "
     "player file instead (open_in_browser=true opens it)."))
 @_wrap
@@ -107,6 +108,12 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
     token = uuid.uuid4().hex
     _player_files[token] = mp3
     data["audio_token"] = token
+    try:  # local page for "Open in tab" (the card asks the host to open it)
+        from . import webserve
+
+        data["tab_url"] = webserve.register(token, data, mp3)
+    except OSError as e:
+        _log(f"player tab page not available: {e}")
     html_dir.mkdir(parents=True, exist_ok=True)
     html = player.write_standalone(data, uri, html_dir / f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html")
     shown = client_supports_apps(ctx)
@@ -122,7 +129,8 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
             f"({_fmt(data['duration'])}"
             + (f", selection {_fmt(sel[0])}-{_fmt(sel[1])}" if sel else "")
             + (f", speed {data['speed']:.0%}" if data["speed"] != 1 else "") + "). "
-            f"Standalone player (open in a browser): {html}" + (" - opened in the browser." if opened else "."))
+            f"Standalone player (open in a browser): {html}" + (" - opened in the browser." if opened else ".")
+            + (f" Browser tab (while this server runs): {data['tab_url']}" if data.get("tab_url") else ""))
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data,
                           meta={"backlinegen/audio": uri})
 
@@ -139,6 +147,27 @@ def player_audio(token: str) -> CallToolResult:
     uri = "data:audio/mpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
     return CallToolResult(content=[TextContent(type="text", text="audio data delivered")],
                           structured_content={"ok": True}, meta={"backlinegen/audio": uri})
+
+
+@apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_open_tab",
+           description="Open a player card in a browser tab on this computer (called by the card itself).")
+@_wrap
+def player_open_tab(token: str, fragment: str = "") -> CallToolResult:
+    import re
+    import subprocess as sp
+
+    from . import webserve
+
+    if fragment and not re.fullmatch(r"#[A-Za-z0-9=&.,_-]*", fragment):
+        raise ValueError("bad fragment")
+    url = webserve.url_for(token)
+    target = (url + fragment) if url else None
+    if target is None:
+        raise ValueError("unknown or expired player")
+    opener = ["open"] if sys.platform == "darwin" else (["cmd", "/c", "start", ""] if sys.platform == "win32" else ["xdg-open"])
+    sp.Popen([*opener, target], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    return CallToolResult(content=[TextContent(type="text", text=f"opened {target}")],
+                          structured_content={"url": target})
 
 
 def _player_resource_html() -> str:
@@ -400,13 +429,21 @@ def audio_info(audio: str) -> str:
 def preprocess_audio(audio: str, output: str | None = None, start_s: float | None = None,
                      duration_s: float | None = None, mono: bool = False, sample_rate: int | None = None,
                      highpass_hz: float | None = None, lowpass_hz: float | None = None, denoise: bool = False,
+                     denoise_db: float | None = None, noise_floor_db: float | None = None,
+                     noise_start_s: float | None = None, noise_duration_s: float | None = None,
                      gain_db: float | None = None, pitch_cents: float | None = None, tempo: float | None = None,
                      normalize: str | None = None, target_lufs: float = -16.0, fade_in_s: float | None = None,
                      fade_out_s: float | None = None, project_dir: str | None = None) -> str:
     """Preprocess audio with FFmpeg in one pass and report the result (audio_info of the output).
 
     start_s/duration_s: trim. mono / sample_rate: convert. highpass_hz/lowpass_hz: filter (e.g. highpass 70 to
-    remove rumble). denoise: FFT denoiser (hiss/hum). gain_db: level. normalize: 'loudness' (EBU R128 to
+    remove rumble). denoise: FFT denoiser (hiss/hum), timing unchanged. denoise_db: how much to reduce the
+    noise (default 12; 6 gentle, 20-30 strong, more sounds watery). noise_floor_db: noise level to remove
+    when there is no sample (-80..-20 dBFS, default -25).
+    noise_start_s + noise_duration_s: a noise sample - a stretch of the input file (its own time, not
+    affected by start_s) where only the hiss/hum/room noise sounds, no playing, 1-3 s. The denoiser learns
+    that noise spectrum and removes it from the whole file; much better than the fixed setting. Implies
+    denoise. Find one with find_noise_sample. gain_db: level. normalize: 'loudness' (EBU R128 to
     target_lufs) or 'peak' (-1 dBFS). pitch_cents: shift pitch, keep tempo (e.g. +25 when frequency_analysis
     says the instrument is tuned 25 cents flat; helps chord recognition). tempo: speed factor, keeps pitch.
     fade_in_s/fade_out_s: fades. output: path (.wav/.flac/.mp3; default <name>_pre.wav next to the input).
@@ -421,12 +458,46 @@ def preprocess_audio(audio: str, output: str | None = None, start_s: float | Non
     dst = pathlib.Path(output).expanduser().resolve() if output else src.with_name(f"{src.stem.replace(' ', '_')}_pre.wav")
     res = preprocess(src, dst, start_s=start_s, duration_s=duration_s, mono=mono, sample_rate=sample_rate,
                      highpass_hz=highpass_hz, lowpass_hz=lowpass_hz, denoise=denoise, gain_db=gain_db,
+                     denoise_db=denoise_db, noise_floor_db=noise_floor_db, noise_start_s=noise_start_s,
+                     noise_duration_s=noise_duration_s,
                      pitch_cents=pitch_cents, tempo=tempo, normalize=normalize, target_lufs=target_lufs,
                      fade_in_s=fade_in_s, fade_out_s=fade_out_s)
     if project_dir:
         _open(project_dir).set_source(dst, "preprocessed: " + (", ".join(res["filters"]) or "converted"))
         res["project"] = f"{project_dir} now uses {dst.name} (detection re-runs on next call)"
     return json.dumps(res, indent=1)
+
+
+@tool
+def find_noise_sample(audio: str | None = None, project_dir: str | None = None, min_duration_s: float = 1.0,
+                      count: int = 5) -> str:
+    """Find candidate noise samples for preprocess_audio's noise_start_s/noise_duration_s: the quietest
+    steady stretches of a file or a project's audio (often before the first note, between songs or after
+    the last note has died away), quietest first.
+
+    Per candidate: the quiet region, its quietest min_duration_s window (sample_start_s/sample_duration_s =
+    the suggested sample), RMS/peak dBFS, below_music_db (how far under the loud parts; >= ~20 is a pause),
+    steadiness_db (level wobble; hiss is < ~2), flatness (hiss/room ~0.3-1, ringing notes or hum < ~0.12),
+    centroid_hz and a verdict. Pick the quietest candidate whose verdict is 'good noise sample'. If none
+    is, say so: a sample with playing in it would remove part of the music. Offer the user the stretch in
+    audio_player(start_s, end_s) to confirm it is only hiss before denoising when it matters."""
+    from .preprocess import quiet_parts
+
+    if bool(audio) == bool(project_dir):
+        raise ValueError("give either audio or project_dir")
+    path = _audio_path(audio) if audio else _open(project_dir).source
+    r = quiet_parts(path, min_duration_s, count)
+    lines = [f"{path} (use this file in preprocess_audio): {_fmt(r['duration_s'])}, music level {r['music_level_db']} dBFS (95th pct of 50 ms levels)"
+             + (f", {r['digital_silence_s']} s of digital silence skipped" if r["digital_silence_s"] else "")]
+    for k, c in enumerate(r["candidates"], 1):
+        lines.append(f"{k}. {c['start_s']:.2f}-{c['end_s']:.2f}s ({_fmt(c['start_s'])}-{_fmt(c['end_s'])}): "
+                     f"sample noise_start_s={c['sample_start_s']} noise_duration_s={c['sample_duration_s']}; "
+                     f"RMS {c['rms_db']} dBFS, peak {c['peak_db']}, {c['below_music_db']} dB below music, "
+                     f"steadiness {c['steadiness_db']} dB, flatness {c['flatness']}, centroid {c['centroid_hz']} Hz"
+                     f" -> {c['verdict']}")
+    if not r["candidates"]:
+        lines.append("no candidates (the file is too short or only digital silence is quiet)")
+    return "\n".join(lines)
 
 
 @tool

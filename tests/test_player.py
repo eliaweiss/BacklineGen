@@ -45,3 +45,45 @@ def test_mcp_app_wiring():
     res = server.apps.resources()[0].resource
     assert res.uri == player.PLAYER_URI and res.mime_type == "text/html;profile=mcp-app"
     assert "ui/initialize" in res.text and "ui/notifications/tool-result" in res.text
+
+
+def test_tab_web_server(tmp_path):
+    import urllib.error
+    import urllib.request
+    import uuid
+
+    from backlinegen import webserve
+
+    mp3 = tmp_path / "a.mp3"
+    mp3.write_bytes(bytes(range(256)) * 40)  # 10240 bytes
+    token = uuid.uuid4().hex
+    url = webserve.register(token, {"title": "t </script>", "duration": 1.0, "peaks": [[0.1]], "audio_token": token},
+                            mp3)
+    assert url.startswith("http://127.0.0.1:") and url.endswith(f"/p/{token}")
+    try:
+        page = urllib.request.urlopen(url).read().decode()
+        data = json.loads(page.split('<script id="bg-data" type="application/json">', 1)[1].split("</script>", 1)[0])
+        assert data["src"] == f"/a/{token}.mp3" and data["tab"] is True and "audio_token" not in data
+        base = url.rsplit("/p/", 1)[0]
+        full = urllib.request.urlopen(f"{base}/a/{token}.mp3")
+        assert full.status == 200 and full.headers["Accept-Ranges"] == "bytes" and len(full.read()) == 10240
+        part = urllib.request.urlopen(urllib.request.Request(f"{base}/a/{token}.mp3", headers={"Range": "bytes=100-199"}))
+        assert part.status == 206 and part.headers["Content-Range"] == "bytes 100-199/10240"
+        assert part.read() == (bytes(range(256)) * 40)[100:200]
+        tail = urllib.request.urlopen(urllib.request.Request(f"{base}/a/{token}.mp3", headers={"Range": "bytes=-10"}))
+        assert tail.read() == (bytes(range(256)) * 40)[-10:]
+        for bad in (f"{base}/p/{uuid.uuid4().hex}", f"{base}/a/{uuid.uuid4().hex}.mp3", f"{base}/etc/passwd"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(bad)
+            assert e.value.code == 404
+    finally:
+        webserve.shutdown()
+
+
+def test_open_tab_rejects_bad_input():
+    from backlinegen import server
+
+    with pytest.raises(Exception):
+        server.player_open_tab("0" * 32, "#t=1&x=<script>")
+    with pytest.raises(Exception):
+        server.player_open_tab("0" * 32, "#t=1")  # unknown player
