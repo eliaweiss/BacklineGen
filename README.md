@@ -47,6 +47,16 @@ Optional, for stem separation (`backlinegen-stems`, `--isolate`):
 uv pip install -e ".[stems]"          # adds Demucs; YouTube URLs also need yt-dlp (brew install yt-dlp)
 ```
 
+Optional, for AI noise reduction of music (`backlinegen-denoise`, MCP `denoise_music`). It runs in its own
+environment because its dependency pins clash with the beat tracker's:
+
+```bash
+uv tool install "audio-separator[cpu]" --with audioread   # [gpu] instead of [cpu] with an NVIDIA GPU
+```
+
+Speech noise reduction (`--speech`, MCP `denoise_speech`) needs nothing: the DeepFilterNet program
+(~28 MB) is downloaded on first use and checked against its SHA-256.
+
 On first run the beat-tracking weights (~80 MB) and the GeneralUser GS soundfont (~31 MB)
 are downloaded and cached.
 
@@ -85,6 +95,27 @@ a laptop CPU (`--device mps` / `cuda` if your torch build supports it).
 the isolated guitar as the recording for detection and for the mix. `no_guitar.wav` is there too
 if you want to play along with the original band.
 
+### Noise reduction (local AI models)
+
+```bash
+backlinegen-denoise song.mp3                         # music -> song_denoised.wav + song_denoised_noise.wav
+backlinegen-denoise song.mp3 --strength aggressive   # removes more hiss
+backlinegen-denoise memo.m4a --speech                # spoken voice (DeepFilterNet 3)
+backlinegen-denoise memo.m4a --speech --reduction-db 20   # keep a little room sound
+```
+
+- **Music**: [Mel-Band Roformer denoise](https://github.com/nomadkaraoke/python-audio-separator) models by
+  aufr33 (normal / aggressive, ~0.9 GB each, downloaded once to `~/.cache/backlinegen/models`), trained on
+  music, so note decays and harmonics stay. Handles hiss, hum, room and changing background noise, and
+  needs no noise-only stretch. About 1.5x the audio length on an Apple M2 (GPU).
+- **Speech**: [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet), faster than real time on a
+  CPU. It is trained on voice and removes instruments too, so don't use it on music.
+
+Both keep the input's sample rate, channels, length and timing (a backing made from the original still
+lines up), are cached in `denoise.json`, and also write `_noise` with what was removed, so you can hear
+whether any music went with it. For steady hiss, `preprocess_audio`'s FFmpeg denoiser with a noise
+sample (see `find_noise_sample`) is much faster.
+
 **Fixing chords:** open `chords.csv`, change the `chord` column (e.g. `Dm` -> `D5`, `G` -> `G7`,
 `C/E`, `N` for no chord, `Dm F` for one chord per beat group) and run the same command again. Your edits are kept; only the MIDI and
 audio are regenerated (a few seconds). `--reanalyze` starts over from detection.
@@ -116,6 +147,8 @@ Tools:
 | Backing track | `analyze`, `diagnose`, `chart`, `chord_timeline`, `beats`, `set_timing` (meter, phase, chord rate, `resync`, downbeat `anchors`), `set_chords`, `render`, `project_info` |
 | Stem separation (Demucs) | `separate_stems` (all stems or one stem + the rest; can feed a stem into a project), `set_source` |
 | Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise - fixed or learned from a noise sample of the file -, gain, loudness/peak normalise, pitch shift in cents, tempo, fades), `find_noise_sample` (quietest steady stretches as candidate noise samples, with a hiss / ringing notes / playing verdict) |
+| AI noise reduction (local models) | `denoise_music` (Mel-Band Roformer, normal / aggressive; can feed the result into a project), `denoise_speech` (DeepFilterNet 3, voice only) |
+| Mix export | `export_mix` - mixdown of the split file (volume, pan, mute, solo per track, optional section) from the original audio, wav (24-bit) / flac / mp3; the player's mixer has an **Export mix** button doing the same (in the card via the host, in a browser tab via the server's local page) |
 | Player card (MCP App) | `audio_player` - interactive card in hosts that support MCP Apps (waveform with bar lines and chords, play/pause, +-5 s, drag to select and loop a section, speed 25-200 % keeping pitch, two lanes for the split file with a mixer behind a Mixer button (volume, mute, solo, pan per lane; Web Audio, so speed still keeps pitch), **Open in tab** to continue in a full browser tab with the same position/selection/speed - served by the MCP server on `127.0.0.1` under an unguessable token, opened via the host's `ui/open-link`, or by the server itself as a fallback); other clients get a standalone HTML player file |
 | Frequency analysis (native C, `clang -O3`) | `frequency_analysis` (tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes), `pitch_classes` (notes heard per bar vs the chart chord) |
 The first analysis of a song takes about a minute; if your MCP client times out, raise its tool

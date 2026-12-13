@@ -22,7 +22,7 @@ def test_build_payload_and_standalone(tmp_path):
     rows = [{"bar": 1, "start_s": "0.0", "beats": 4, "chord": "Am"}, {"bar": 2, "start_s": "1.5", "beats": 4, "chord": "Am"},
             {"bar": 3, "start_s": "2.2", "beats": 2, "chord": "D5"}]
     markers = player.bar_markers(rows, 4)
-    assert [m["label"] for m in markers] == ["1 Am", "", "3 D5"]
+    assert [m["label"] for m in markers] == ["Am", "", "D5"]
     data, uri, mp3 = player.build(src, tmp_path / "cache", "song", "sub", markers, (0.5, 2.0), 0.75,
                                   ["recording", "backing"], split_lanes=True)
     assert uri.startswith("data:audio/mpeg;base64,") and mp3.exists()
@@ -87,3 +87,35 @@ def test_open_tab_rejects_bad_input():
         server.player_open_tab("0" * 32, "#t=1&x=<script>")
     with pytest.raises(Exception):
         server.player_open_tab("0" * 32, "#t=1")  # unknown player
+
+
+def test_mix_export_matches_web_audio_law(tmp_path):
+    import math
+
+    from backlinegen import mixexport
+
+    sr = 44100
+    t = np.arange(sr) / sr
+    rec, bk = 0.5 * np.sin(2 * np.pi * 220 * t), 0.4 * np.sin(2 * np.pi * 330 * t)
+    src = tmp_path / "split.wav"
+    sf.write(src, np.stack([rec, bk], 1).astype(np.float32), sr, subtype="FLOAT")
+    L = mixexport.Lane
+    # backing muted, recording hard left -> left = recording, right = silence
+    r = mixexport.export(src, [L(1.0, -1.0), L(1.0, 0.0, mute=True)], tmp_path, "s", ["recording", "backing"])
+    y, _ = sf.read(r["path"])
+    assert np.allclose(y[:, 0], rec, atol=1e-4) and np.abs(y[:, 1]).max() < 1e-4
+    assert r["mix"] == "recording 100% L100, backing off"
+    # both centred at 70 % / 100 %: equal-power centre = cos(pi/4) per side
+    r = mixexport.export(src, [L(0.7, 0.0), L(1.0, 0.0)], tmp_path, "s", fmt="flac")
+    y, _ = sf.read(r["path"])
+    want = (0.7 * rec + bk) * math.cos(math.pi / 4)
+    assert np.allclose(y[:, 0], want, atol=1e-4) and np.allclose(y[:, 1], want, atol=1e-4)
+    # solo + section + loud mix gets lowered instead of clipping
+    r = mixexport.export(src, [L(1.5, 0.0, solo=True), L(1.5, 0.0)], tmp_path, "s", start_s=0.25, end_s=0.75, fmt="mp3")
+    assert abs(r["duration_s"] - 0.5) < 0.06 and r["path"].endswith(".mp3")
+    loud = mixexport.export(src, [L(1.5, -1.0), L(1.5, -1.0)], tmp_path, "s")
+    assert loud["normalized_db"] < 0 and np.abs(sf.read(loud["path"])[0]).max() <= 1.0
+    # percent-style values from a person / model are accepted
+    assert L.parse({"volume": 70, "pan": -100}) == L(0.7, -1.0)
+    with pytest.raises(ValueError):
+        mixexport.export(src, [L()], tmp_path, "s")  # 2 channels, 1 lane

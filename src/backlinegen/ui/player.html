@@ -28,7 +28,17 @@
   .sub { color: var(--muted); font-size: 12px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chip { font-size: 12px; color: var(--muted); border: 1px solid var(--line); padding: 3px 8px; border-radius: 999px; flex: none; }
   .wave-wrap { position: relative; border-radius: 12px; background: rgba(5, 8, 24, 0.55); border: 1px solid var(--line); }
-  canvas { display: block; width: 100%; height: 172px; cursor: crosshair; touch-action: none; border-radius: 12px; }
+  .wave-scroll { overflow-x: auto; overflow-y: hidden; border-radius: 12px; scrollbar-width: thin;
+                 scrollbar-color: rgba(139, 157, 255, 0.35) transparent; }
+  .wave-scroll::-webkit-scrollbar { height: 6px; }
+  .wave-scroll::-webkit-scrollbar-thumb { background: rgba(139, 157, 255, 0.35); border-radius: 3px; }
+  .wave-inner { width: 100%; }
+  /* the canvas stays the size of the visible area; the inner div gives the scroll range when zoomed */
+  canvas { display: block; position: sticky; left: 0; width: 100%; height: 172px; cursor: crosshair; touch-action: none; border-radius: 12px; }
+  .zoom { padding: 3px 4px; gap: 2px; flex: none; }
+  .zoom button { border: 0; background: transparent; padding: 5px 7px; border-radius: 7px; }
+  .zoom button:hover:not(:disabled) { background: rgba(124, 92, 255, 0.22); }
+  .zoomval { font-variant-numeric: tabular-nums; font-size: 12px; min-width: 42px; text-align: center; color: var(--muted); }
   .phl { position: absolute; top: 4px; transform: translateX(-50%); background: var(--accent); color: #fff; font-size: 11px;
          padding: 1px 6px; border-radius: 6px; pointer-events: none; font-variant-numeric: tabular-nums; }
   .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
@@ -66,6 +76,14 @@
   .lane .val { font-variant-numeric: tabular-nums; font-size: 12px; text-align: right; color: var(--muted); }
   .lane .lr { font-size: 11px; color: var(--muted); text-align: center; }
   .lane.off .name, .lane.off .dot { opacity: 0.35; }
+  .export { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; padding-top: 8px;
+            border-top: 1px solid rgba(139, 157, 255, 0.12); font-size: 12.5px; }
+  .export select { font: inherit; color: var(--text); background: rgba(139, 157, 255, 0.08); border: 1px solid var(--line);
+                   border-radius: 8px; padding: 4px 6px; }
+  .export label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+  .export .res { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .export .res b { color: var(--text); font-weight: 600; }
+  .export a { color: #b69bff; cursor: pointer; text-decoration: underline; }
   #mixerBtn.changed::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #ffb547; margin-left: 2px; }
   /* full page (browser tab / standalone file) */
   body.page { min-height: 100vh; padding: clamp(16px, 4vw, 48px);
@@ -86,12 +104,19 @@
     <div class="icon"><svg viewBox="0 0 24 24"><path d="M9 3v10.6A4 4 0 1 0 11 17V7h6V3H9z"/></svg></div>
     <div class="titles"><div class="title" id="title">Loading…</div><div class="sub" id="sub"></div></div>
     <div class="chip" id="chip" hidden></div>
+    <div class="group zoom" id="zoomBox" aria-label="Waveform zoom">
+      <button id="zoomOut" title="Zoom out" aria-label="Zoom out" disabled><svg viewBox="0 0 24 24"><path d="M5 11h14v2H5z"/></svg></button>
+      <span class="zoomval" id="zoomVal">100%</span>
+      <button id="zoomIn" title="Zoom in (⌘/Ctrl + scroll or pinch on the waveform)" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
+      <button id="zoomSel" title="Zoom to the selection" aria-label="Zoom to selection" disabled><svg viewBox="0 0 24 24"><path d="M4 4h5v2H6v12h3v2H4V4zm11 0h5v16h-5v-2h3V6h-3V4zm-5 5h4v6h-4z"/></svg></button>
+      <button id="zoomFit" title="Fit the whole song" aria-label="Fit entire track" disabled><svg viewBox="0 0 24 24"><path d="M3 5h2v14H3V5zm16 0h2v14h-2V5zM6.5 12 10 8.5V11h4V8.5l3.5 3.5-3.5 3.5V13h-4v2.5L6.5 12z"/></svg></button>
+    </div>
     <button id="tab" title="Open this player in a separate browser tab (keeps position, selection and speed)" hidden>
       <svg viewBox="0 0 24 24"><path d="M14 3h7v7h-2V6.4l-9.3 9.3-1.4-1.4L17.6 5H14V3zM5 5h6v2H5v12h12v-6h2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>Open in tab
     </button>
   </header>
   <div class="wave-wrap" id="waveWrap">
-    <canvas id="wave"></canvas>
+    <div class="wave-scroll" id="waveScroll"><div class="wave-inner" id="waveInner"><canvas id="wave"></canvas></div></div>
     <div class="phl" id="phl" hidden>0:00</div>
   </div>
   <div class="status" id="status" hidden></div>
@@ -140,8 +165,17 @@
       <button id="mixReset" title="Reset volumes, mutes and solos">Reset</button>
     </div>
     <div id="lanes"></div>
+    <div class="export" id="exportRow" hidden>
+      <button id="expBtn" title="Render this mix from the original audio to a file">
+        <svg viewBox="0 0 24 24"><path d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3zM5 18h14v2H5z"/></svg>Export mix
+      </button>
+      <select id="expFmt" aria-label="format"><option value="wav">WAV</option><option value="mp3">MP3</option><option value="flac">FLAC</option></select>
+      <label><input type="checkbox" id="expSel"> selection only</label>
+      <span class="res" id="expRes"></span>
+      <span id="expAct" style="flex:none"></span>
+    </div>
   </div>
-  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · Home/0 song start · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed</div>
+  <div class="hint">Drag on the waveform to select a section, click to seek · Space play/pause · Home/0 song start · ←/→ 5 s · [ ] set selection · S selection start · L loop · −/+ speed · ⌘/Ctrl + scroll or pinch to zoom</div>
 </div>
 
 <script id="bg-data" type="application/json">/*__BACKLINEGEN_DATA__*/null</script>
@@ -152,8 +186,13 @@
   const audio = new Audio();
   audio.preload = "auto";
   audio.preservesPitch = true; audio.mozPreservesPitch = true; audio.webkitPreservesPitch = true;
-  const canvas = $("wave"), ctx = canvas.getContext("2d");
-  const S = { data: null, sel: null, loop: true, showBars: true, drag: null, raf: 0, base: null, dpr: 1, speed: 100 };
+  const canvas = $("wave"), ctx = canvas.getContext("2d"), sc = $("waveScroll");
+  const S = { data: null, sel: null, loop: true, showBars: true, drag: null, raf: 0, base: null, dpr: 1, speed: 100,
+              zoom: 1, progScroll: false, userScrollAt: 0, edgeRaf: 0 };
+  const ZMAX = 32, ZSTEPS = [1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+  // Fine waveform for zooming: the payload only has PEAK_BINS values per lane, so on the first zoom the
+  // audio is decoded once in the browser into a ~344 values/s envelope (the decoded samples are dropped).
+  const HR = { state: "", peaks: null, rate: 0 };
   let hostCaps = {};
   let request = () => Promise.reject(new Error("no host"));
   const inFrame = window.top !== window;
@@ -171,10 +210,17 @@
   };
   const fmtShort = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
   const dur = () => (S.data && S.data.duration) || audio.duration || 0;
+  // Visible window as fractions of the song: f0 = left edge, fs = width (1 / zoom).
+  function view() {
+    const z = S.zoom, fs = 1 / z;
+    const f0 = z > 1 ? Math.max(0, Math.min(1 - fs, sc.scrollLeft / Math.max(1, sc.clientWidth * z))) : 0;
+    return { f0, fs };
+  }
 
   // ── drawing ─────────────────────────────────────────────────────────────
   function layout() {
     S.dpr = window.devicePixelRatio || 1;
+    canvas.style.width = `${sc.clientWidth}px`;
     const w = canvas.clientWidth, h = canvas.clientHeight;
     canvas.width = Math.max(1, Math.round(w * S.dpr));
     canvas.height = Math.max(1, Math.round(h * S.dpr));
@@ -191,14 +237,17 @@
     const lanes = d && d.peaks ? d.peaks.length : 0;
     const strip = (S.showBars && d && d.markers && d.markers.length) ? STRIP * dpr : 0;
     const top = 6 * dpr, axisTop = H - AXIS * dpr, bottom = axisTop - strip, laneH = (bottom - top) / Math.max(1, lanes);
+    const { f0, fs } = view(), D = dur();
+    const hr = HR.peaks && HR.peaks.length === lanes && D > 0 ? HR.peaks : null;
     const grad = c.createLinearGradient(0, 0, W, 0);
     grad.addColorStop(0, "#a875ff"); grad.addColorStop(0.45, "#7c5cff"); grad.addColorStop(0.65, "#4f7cff"); grad.addColorStop(1, "#23d6ff");
     for (let l = 0; l < lanes; l++) {
-      const p = d.peaks[l], mid = top + laneH * (l + 0.5), amp = laneH / 2 * 0.92;
+      const p = hr ? hr[l] : d.peaks[l], mid = top + laneH * (l + 0.5), amp = laneH / 2 * 0.92;
+      const n = hr ? D * HR.rate : p.length;  // bins per whole song
       c.globalAlpha = laneAudible(l) ? 1 : 0.22;
       c.fillStyle = grad;
       for (let x = 0; x < W; x++) {
-        const i0 = Math.floor(x / W * p.length), i1 = Math.max(i0 + 1, Math.floor((x + 1) / W * p.length));
+        const i0 = Math.floor((f0 + x / W * fs) * n), i1 = Math.max(i0 + 1, Math.floor((f0 + (x + 1) / W * fs) * n));
         let v = 0;
         for (let i = i0; i < i1 && i < p.length; i++) v = Math.max(v, p[i]);
         const hgt = Math.max(dpr * 0.6, v * amp);
@@ -215,11 +264,12 @@
     }
     c.globalAlpha = 1;
     // bar lines + chord labels
-    if (S.showBars && d && d.markers && d.markers.length && dur() > 0) {
+    if (S.showBars && d && d.markers && d.markers.length && D > 0) {
       let lastLabelX = -1e9;
       c.font = `${10.5 * dpr}px system-ui, sans-serif`;
       for (const m of d.markers) {
-        const x = Math.round(m.t / dur() * W);
+        const x = Math.round((m.t / D - f0) / fs * W);
+        if (x < -1 || x > W + 1) continue;
         c.fillStyle = m.label ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.08)";
         c.fillRect(x, top, Math.max(1, dpr * 0.6), bottom - top);
         if (m.label && x - lastLabelX > 8 * dpr && x + c.measureText(m.label).width + 4 * dpr < W) {  // own strip
@@ -231,16 +281,18 @@
       }
     }
     // time axis
-    const D = dur();
     if (D > 0) {
-      const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
-      const step = steps.find((s) => D / s <= Math.max(4, W / dpr / 80)) || 600;
+      const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+      const t0 = f0 * D, span = fs * D;
+      const step = steps.find((s) => span / s <= Math.max(4, W / dpr / 80)) || 600;
+      const label = (t) => step >= 1 ? fmtShort(t)
+        : `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
       c.fillStyle = "rgba(154,164,214,0.85)"; c.font = `${10.5 * dpr}px system-ui, sans-serif`;
-      for (let t = 0; t <= D + 1e-6; t += step) {
-        const x = t / D * W;
+      for (let k = Math.ceil(t0 / step - 1e-6); k * step <= Math.min(D, t0 + span) + 1e-6; k++) {
+        const t = k * step, x = (t - t0) / span * W;
         c.fillRect(Math.round(x), axisTop, dpr, 4 * dpr);
-        const label = fmtShort(t), tw = c.measureText(label).width;
-        c.fillText(label, Math.min(W - tw - 2 * dpr, Math.max(0, x - tw / 2)), H - 4 * dpr);
+        const lb = label(t), tw = c.measureText(lb).width;
+        c.fillText(lb, Math.min(W - tw - 2 * dpr, Math.max(0, x - tw / 2)), H - 4 * dpr);
       }
     }
     S.base = off;
@@ -254,11 +306,12 @@
     const strip = (S.showBars && S.data.markers && S.data.markers.length) ? STRIP * dpr : 0;
     const D = dur(), bottom = H - AXIS * dpr - strip;
     if (!(D > 0)) return;
-    const X = (t) => t / D * W;
+    const { f0, fs } = view();
+    const X = (t) => (t / D - f0) / fs * W;
     // played part: dim the rest
     const px = X(audio.currentTime || 0);
     ctx.fillStyle = "rgba(5,8,24,0.38)";
-    ctx.fillRect(px, 0, W - px, bottom);
+    if (px < W) ctx.fillRect(Math.max(0, px), 0, W - Math.max(0, px), bottom);
     // selection
     if (S.sel) {
       const a = X(S.sel.start), b = X(S.sel.end);
@@ -269,9 +322,102 @@
     // playhead
     ctx.fillStyle = "#b69bff"; ctx.fillRect(px - dpr, 0, 2 * dpr, bottom);
     const phl = $("phl");
-    phl.hidden = false; phl.textContent = fmt(audio.currentTime || 0);
+    phl.hidden = px < -dpr || px > W + dpr; phl.textContent = fmt(audio.currentTime || 0);
     phl.style.left = `${Math.min(canvas.clientWidth - 28, Math.max(28, px / dpr))}px`;
   }
+
+  // ── zoom ────────────────────────────────────────────────────────────────
+  function setScroll(px) {
+    const v = Math.max(0, Math.min(sc.clientWidth * (S.zoom - 1), px));
+    if (Math.abs(v - sc.scrollLeft) >= 1) { S.progScroll = true; sc.scrollLeft = v; }
+  }
+  // anchorT (s) stays at anchorX (css px from the left of the view). Default: the playhead if visible, else the centre.
+  function setZoom(z, anchorT, anchorX) {
+    const D = dur(), w = sc.clientWidth;
+    z = Math.max(1, Math.min(ZMAX, +z || 1));
+    if (D > 0 && anchorT == null) {
+      const v = view(), f = (audio.currentTime || 0) / D;
+      if (f >= v.f0 && f <= v.f0 + v.fs) { anchorT = f * D; anchorX = (f - v.f0) / v.fs * w; }
+      else { anchorT = (v.f0 + v.fs / 2) * D; anchorX = w / 2; }
+    }
+    S.zoom = z;
+    S.progScroll = true;  // the browser may clamp scrollLeft when the range shrinks
+    $("waveInner").style.width = `${z * 100}%`;
+    if (D > 0 && anchorT != null) setScroll(anchorT / D * w * z - (anchorX ?? w / 2));
+    $("zoomVal").textContent = `${Math.round(z * 100)}%`;
+    $("zoomOut").disabled = $("zoomFit").disabled = z <= 1;
+    $("zoomIn").disabled = z >= ZMAX;
+    if (z > 1) ensureHiRes();
+    S.base = null; draw();
+  }
+  function zoomStep(dir) {
+    const z = S.zoom;
+    setZoom(dir > 0 ? (ZSTEPS.find((s) => s > z * 1.01) ?? ZMAX) : ([...ZSTEPS].reverse().find((s) => s < z / 1.01) ?? 1));
+  }
+  function zoomToSel() {
+    if (!S.sel || !(dur() > 0)) return;
+    setZoom(dur() / ((S.sel.end - S.sel.start) * 1.15), (S.sel.start + S.sel.end) / 2, sc.clientWidth / 2);
+  }
+  // Keep the playhead in view: centre = only when it is off screen (seek); else page along while playing.
+  function reveal(centre) {
+    if (S.zoom <= 1 || !(dur() > 0)) return;
+    const w = sc.clientWidth, x = (audio.currentTime || 0) / dur() * w * S.zoom, left = sc.scrollLeft;
+    if (centre) { if (x < left || x > left + w) setScroll(x - w / 2); return; }
+    const pad = Math.min(80, w / 5);
+    if (x < left + pad) setScroll(x - pad);
+    else if (x > left + w - pad) setScroll(x - w + pad);
+  }
+  async function ensureHiRes() {
+    if (HR.state || !audio.src || !S.data || !S.data.peaks) return;
+    const src = audio.src;
+    HR.state = "loading";
+    try {
+      const buf = await (await fetch(src)).arrayBuffer();
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      const ab = await new OAC(1, 1, 22050).decodeAudioData(buf);
+      if (audio.src !== src) return;
+      const hop = 64, n = Math.ceil(ab.length / hop), lanes = S.data.peaks.length;
+      const chans = Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c));
+      const out = [];
+      let top = 0;
+      for (let l = 0; l < lanes; l++) {
+        const use = lanes > 1 ? [chans[Math.min(l, chans.length - 1)]] : chans;  // 1 lane = mono downmix
+        const env = new Float32Array(n), k = use.length;
+        for (let i = 0; i < n; i++) {
+          let m = 0;
+          for (let j = i * hop, e = Math.min(ab.length, j + hop); j < e; j++) {
+            let s = 0;
+            for (let c = 0; c < k; c++) s += use[c][j];
+            s = Math.abs(s / k);
+            if (s > m) m = s;
+          }
+          env[i] = m; if (m > top) top = m;
+        }
+        out.push(env);
+      }
+      if (top > 0) out.forEach((env) => { for (let i = 0; i < env.length; i++) env[i] /= top; });
+      HR.peaks = out; HR.rate = ab.sampleRate / hop; HR.state = "ready";
+      S.base = null; draw();
+    } catch (e) {
+      HR.state = "failed";  // keep the coarse waveform
+    }
+  }
+  $("zoomIn").onclick = () => zoomStep(1);
+  $("zoomOut").onclick = () => zoomStep(-1);
+  $("zoomFit").onclick = () => setZoom(1, 0, 0);
+  $("zoomSel").onclick = zoomToSel;
+  sc.addEventListener("scroll", () => {
+    if (S.progScroll) S.progScroll = false; else S.userScrollAt = performance.now();
+    S.base = null; draw();
+  });
+  // ⌘/Ctrl + wheel and trackpad pinch (sent as ctrl + wheel) zoom around the pointer.
+  sc.addEventListener("wheel", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !(dur() > 0)) return;
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect(), x = Math.max(0, Math.min(r.width, e.clientX - r.left));
+    const v = view(), dy = Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode === 1 ? 16 : 1)));
+    setZoom(S.zoom * Math.exp(-dy * 0.01), (v.f0 + x / r.width * v.fs) * dur(), x);
+  }, { passive: false });
 
   // ── mixer ───────────────────────────────────────────────────────────────
   function laneAudible(l) {
@@ -284,6 +430,7 @@
     const n = data.peaks ? data.peaks.length : 0;
     $("mixerBtn").hidden = n < 2;  // the panel itself stays closed until the button is pressed
     showMixer(false);
+    updateExportRow();
     M.lanes = [];
     if (n < 2) return;
     const pans = data.lane_pan || [];
@@ -317,6 +464,7 @@
       box.appendChild(row);
     });
     applyMix();
+    updateExportRow();
   }
   function ensureGraph() {
     // Created on the first user gesture (autoplay policy); afterwards all audio goes through it.
@@ -384,6 +532,7 @@
   function tick() {
     if (S.sel && S.loop && !audio.paused && audio.currentTime >= S.sel.end - 0.01) audio.currentTime = S.sel.start;
     $("cur").textContent = fmt(audio.currentTime);
+    if (!S.drag && performance.now() - S.userScrollAt > 2500) reveal(false);
     draw();
     S.raf = audio.paused ? 0 : requestAnimationFrame(tick);
   }
@@ -403,6 +552,7 @@
   function seek(t) {
     audio.currentTime = Math.max(0, Math.min(dur() || 0, t));
     $("cur").textContent = fmt(audio.currentTime);
+    reveal(true);
     draw();
   }
   function setSpeed(pct) {
@@ -419,6 +569,8 @@
     $("selText").textContent = S.sel ? `${fmt(S.sel.start)} - ${fmt(S.sel.end)} (${(S.sel.end - S.sel.start).toFixed(2)}s)`
                                      : "none - drag on the waveform";
     $("toSel").disabled = !S.sel; $("selClear").disabled = !S.sel;
+    $("zoomSel").disabled = !S.sel;
+    if (typeof updateExportRow === "function") updateExportRow();
     draw();
   }
   // ── open in a separate tab ─────────────────────────────────────────────────
@@ -429,6 +581,7 @@
     if (!S.showBars) q.push("bars=0");
     if (M.lanes.length > 1) q.push(`mix=${mixFragment()}`);
     if (S.mixerOpen) q.push("mixer=1");
+    if (S.zoom > 1) q.push(`zoom=${+S.zoom.toFixed(2)}`, `view=${(view().f0 * dur()).toFixed(2)}`);
     return "#" + q.join("&");
   }
   function applyFragment(hash) {
@@ -439,6 +592,7 @@
     if (q.has("mix")) applyMixFragment(q.get("mix"));
     if (q.get("mixer") === "1") showMixer(true);
     if (q.has("sel")) { const [a, b] = q.get("sel").split(",").map(Number); if (isFinite(a) && isFinite(b)) setSel(a, b); }
+    if (q.has("zoom")) { const z = +q.get("zoom"), v0 = +(q.get("view") || 0); if (z > 1) setZoom(z, isFinite(v0) ? v0 : 0, 0); }
     if (q.has("t")) {
       const t = +q.get("t");
       const go = () => seek(t);
@@ -472,6 +626,64 @@
     status(url ? `Could not open a tab (${tried.join("; ") || "popup blocked"}). Open it yourself: ${url}`
                : "This player has no tab link (the server could not start its local web page).");
   }
+  // ── export the mix (rendered by the MCP server from the original audio) ──────
+  async function openUrl(url) {
+    if (inFrame && hostCaps.openLinks) {
+      try { const r = await request("ui/open-link", { url }); if (!(r && r.isError)) return true; } catch (e) { /* fall through */ }
+    }
+    return !!window.open(url, "_blank");
+  }
+  function canExport() {
+    const d = S.data || {};
+    if (M.lanes.length < 2 || !d.audio_token && !d.tab) return false;
+    return inFrame ? !!hostCaps.serverTools : !!d.tab;  // card: via the host; tab: via the local web server
+  }
+  function updateExportRow() {
+    $("exportRow").hidden = !canExport();
+    $("expSel").disabled = !S.sel;
+    if (!S.sel) $("expSel").checked = false;
+  }
+  async function exportMix() {
+    const d = S.data || {};
+    const args = { lanes: M.lanes.map((L) => ({ volume: +L.vol.toFixed(3), pan: +L.pan.toFixed(3), mute: L.mute, solo: L.solo })),
+                   format: $("expFmt").value };
+    if ($("expSel").checked && S.sel) { args.start_s = +S.sel.start.toFixed(3); args.end_s = +S.sel.end.toFixed(3); }
+    const res = $("expRes"), act = $("expAct");
+    $("expBtn").disabled = true; res.textContent = "Rendering…"; act.innerHTML = "";
+    try {
+      let out;
+      if (inFrame) {
+        const r = await request("tools/call", { name: "player_export_mix", arguments: { token: d.audio_token, ...args } });
+        if (r && r.isError) throw new Error((r.content && r.content[0] && r.content[0].text) || "export failed");
+        out = { ...(r.structuredContent || {}), text: r.content && r.content[0] && r.content[0].text };
+      } else {
+        const token = location.pathname.split("/").pop();
+        const r = await fetch(`/x/${token}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
+        out = await r.json();
+        if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+      }
+      const name = (out.path || "").split("/").pop();
+      res.innerHTML = "";
+      const b = document.createElement("b"); b.textContent = name; b.title = out.path || "";
+      res.append("Saved ", b, ` · ${fmtShort(out.duration_s || 0)}${out.normalized_db ? ` · lowered ${Math.abs(out.normalized_db)} dB` : ""} `);
+      if (out.url) {
+        const a = document.createElement("a"); a.textContent = inFrame ? "Open" : "Download";
+        if (inFrame) a.onclick = async () => { if (!(await openUrl(out.url))) res.textContent = `Open it yourself: ${out.url}`; };
+        else { a.href = out.url; a.download = name; }
+        act.append(a);
+      }
+      if (inFrame && hostCaps.updateModelContext && out.text) {  // let the AI know, quietly (no chat message)
+        request("ui/update-model-context", { content: [{ type: "text", text: `The user exported a mix from the player card: ${out.text}` }] })
+          .catch(() => {});
+      }
+    } catch (e) {
+      res.textContent = `Export failed: ${e.message || e}`;
+    } finally {
+      $("expBtn").disabled = false;
+    }
+  }
+  $("expBtn").onclick = exportMix;
+
   let flashTimer = 0;
   function flash(msg) {
     const c = $("chip"); const prevHidden = c.hidden, prev = c.textContent;
@@ -486,6 +698,7 @@
   audio.addEventListener("loadedmetadata", () => {
     audio.playbackRate = S.speed / 100;  // loading a source resets the rate
     $("dur").textContent = fmt(dur()); $("play").disabled = false; S.base = null; draw();
+    if (S.zoom > 1) ensureHiRes();
   });
   audio.addEventListener("error", () => status("Could not load the audio."));
 
@@ -511,37 +724,56 @@
   $("mixerBtn").onclick = () => showMixer(!S.mixerOpen);
   $("bars").onclick = () => { S.showBars = !S.showBars; $("bars").classList.toggle("on", S.showBars); S.base = null; draw(); };
 
-  // waveform: click = seek, drag = select, drag an edge = adjust
-  const timeAt = (ev) => {
-    const r = canvas.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * dur();
+  // waveform: click = seek, drag = select, drag an edge = adjust (scrolls along at the edges when zoomed)
+  const timeAtX = (clientX) => {
+    const r = canvas.getBoundingClientRect(), v = view();
+    return (v.f0 + Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * v.fs) * dur();
   };
+  const timeAt = (ev) => timeAtX(ev.clientX);
+  const edgeTol = () => 7 / canvas.clientWidth * dur() / S.zoom;
+  function dragTo(clientX) {
+    const d = S.drag;
+    if (d.edge === "new" && !d.moved && Math.abs(clientX - d.x0) <= 4) return;
+    d.moved = true;
+    setSel(d.other, timeAtX(clientX));  // `other` = the fixed end of the selection
+  }
+  function edgeScroll() {
+    S.edgeRaf = 0;
+    if (!S.drag || S.zoom <= 1) return;
+    const r = canvas.getBoundingClientRect(), x = S.drag.lastX, m = 12;
+    const over = x < r.left + m ? x - r.left - m : x > r.right - m ? x - r.right + m : 0;
+    if (over && (S.drag.moved || S.drag.edge !== "new")) {
+      setScroll(sc.scrollLeft + Math.max(-40, Math.min(40, over * 0.5)));
+      dragTo(x);
+    }
+    S.edgeRaf = requestAnimationFrame(edgeScroll);
+  }
   canvas.addEventListener("pointerdown", (ev) => {
     if (!(dur() > 0)) return;
     canvas.setPointerCapture(ev.pointerId);
-    const t = timeAt(ev), tol = 7 / canvas.clientWidth * dur();
-    if (S.sel && Math.abs(t - S.sel.start) < tol) S.drag = { edge: "start", x0: ev.clientX };
-    else if (S.sel && Math.abs(t - S.sel.end) < tol) S.drag = { edge: "end", x0: ev.clientX };
-    else S.drag = { edge: "new", from: t, x0: ev.clientX };
+    const t = timeAt(ev), tol = edgeTol(), base = { x0: ev.clientX, lastX: ev.clientX, moved: false };
+    if (S.sel && Math.abs(t - S.sel.start) < tol) S.drag = { ...base, edge: "start", other: S.sel.end };
+    else if (S.sel && Math.abs(t - S.sel.end) < tol) S.drag = { ...base, edge: "end", other: S.sel.start };
+    else S.drag = { ...base, edge: "new", other: t };
+    if (S.zoom > 1 && !S.edgeRaf) S.edgeRaf = requestAnimationFrame(edgeScroll);
   });
   canvas.addEventListener("pointermove", (ev) => {
     if (!S.drag) {
       if (S.sel && dur() > 0) {
-        const t = timeAt(ev), tol = 7 / canvas.clientWidth * dur();
+        const t = timeAt(ev), tol = edgeTol();
         canvas.style.cursor = Math.abs(t - S.sel.start) < tol || Math.abs(t - S.sel.end) < tol ? "ew-resize" : "crosshair";
       }
       return;
     }
-    const t = timeAt(ev);
-    if (S.drag.edge === "start") setSel(t, S.sel.end);
-    else if (S.drag.edge === "end") setSel(S.sel.start, t);
-    else if (Math.abs(ev.clientX - S.drag.x0) > 4) setSel(S.drag.from, t);
+    S.drag.lastX = ev.clientX;
+    dragTo(ev.clientX);
   });
   canvas.addEventListener("pointerup", (ev) => {
     const d = S.drag; S.drag = null;
-    if (d && d.edge === "new" && Math.abs(ev.clientX - d.x0) <= 4) seek(timeAt(ev));
+    if (d && d.edge === "new" && !d.moved) seek(timeAt(ev));
     else if (d && S.sel && (audio.currentTime < S.sel.start || audio.currentTime > S.sel.end)) seek(S.sel.start);
   });
+  canvas.addEventListener("pointercancel", () => { S.drag = null; });
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" && e.key !== " ") return;
     const k = e.key;
@@ -572,7 +804,9 @@
     $("dur").textContent = fmt(data.duration || 0);
     $("bars").hidden = !(data.markers && data.markers.length);
     setSpeed(Math.round((data.speed || 1) * 100));
+    HR.state = ""; HR.peaks = null;
     S.base = null; layout();
+    setZoom(1, 0, 0);
     if (data.selection) setSel(data.selection[0], data.selection[1]); else setSel(null, null);
     $("tab").hidden = !(inFrame && (data.tab_url || data.audio_token));
     setupMixer(data);
@@ -633,6 +867,7 @@
     appCapabilities: { availableDisplayModes: ["inline"] },
   }).then((r) => {
     hostCaps = (r && r.hostCapabilities) || {};
+    if (S.data) updateExportRow();
     notify("ui/notifications/initialized", {});
   }).catch((e) => status(`Host handshake failed: ${e.message || e}`));
   let lastH = 0;

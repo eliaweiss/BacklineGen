@@ -7,6 +7,7 @@ Register with Claude Code: claude mcp add backlinegen -- /path/to/.venv/bin/back
 
 import functools
 import json
+import pathlib
 import sys
 import time
 
@@ -30,6 +31,7 @@ the full review guide."""
 
 _projects: dict[str, Project] = {}
 _player_files: dict[str, "pathlib.Path"] = {}  # audio_token -> compressed audio, for player_audio
+_player_src: dict[str, dict] = {}  # audio_token -> original file + where exports go (for player_export_mix)
 apps = Apps()
 
 
@@ -43,6 +45,11 @@ def _wrap(fn):
             raise
         except (ValueError, FileNotFoundError, KeyError, IndexError, RuntimeError, SystemExit) as e:
             raise ToolError(f"{type(e).__name__}: {e}") from e
+        except Exception as e:  # a bug: still say what it was, and log the traceback
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+            raise ToolError(f"internal error ({type(e).__name__}: {e})") from e
     return wrapper
 
 
@@ -107,11 +114,14 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
                                   split_lanes=(which == "split"))
     token = uuid.uuid4().hex
     _player_files[token] = mp3
+    _player_src[token] = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"),
+                          "names": data.get("lane_labels") or []}
     data["audio_token"] = token
     try:  # local page for "Open in tab" (the card asks the host to open it)
         from . import webserve
 
         data["tab_url"] = webserve.register(token, data, mp3)
+        webserve.set_export_handler(_tab_export)
     except OSError as e:
         _log(f"player tab page not available: {e}")
     html_dir.mkdir(parents=True, exist_ok=True)
@@ -168,6 +178,42 @@ def player_open_tab(token: str, fragment: str = "") -> CallToolResult:
     sp.Popen([*opener, target], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     return CallToolResult(content=[TextContent(type="text", text=f"opened {target}")],
                           structured_content={"url": target})
+
+
+def _export(src: "pathlib.Path", out_dir: "pathlib.Path", stem: str, names: list[str], lanes: list, start_s, end_s,
+            fmt: str) -> CallToolResult:
+    from . import mixexport
+
+    parsed = [mixexport.Lane.parse(l) for l in lanes]
+    res = mixexport.export(src, parsed, out_dir, stem, names or None, start_s, end_s, fmt)
+    try:
+        from . import webserve
+
+        res["url"] = webserve.register_file(pathlib.Path(res["path"]))
+    except OSError:
+        pass
+    span = "" if start_s is None and end_s is None else f", {_fmt(start_s or 0)}-{_fmt(end_s) if end_s is not None else 'end'}"
+    text = (f"Exported mix ({res['mix']}{span}) to {res['path']} ({_fmt(res['duration_s'])}, {res['sample_rate']} Hz, "
+            f"{res['format']}" + (f", lowered {abs(res['normalized_db'])} dB to avoid clipping" if res["normalized_db"] else "")
+            + ")." + (f" Open: {res['url']}" if res.get("url") else ""))
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=res)
+
+
+def _tab_export(token, lanes, start_s, end_s, fmt) -> dict:
+    """Export requested from a tab page (POST /x/<token> on the local web server)."""
+    res = player_export_mix(token, lanes, start_s, end_s, fmt)
+    return {**res.structured_content, "text": res.content[0].text}
+
+
+@apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_export_mix",
+           description="Export the card's current mixer settings as an audio file (called by the card itself).")
+@_wrap
+def player_export_mix(token: str, lanes: list[dict], start_s: float | None = None, end_s: float | None = None,
+                      format: str = "wav") -> CallToolResult:
+    src = _player_src.get(token)
+    if src is None:
+        raise ValueError("unknown or expired player (show the player again)")
+    return _export(src["path"], src["dir"], src["stem"], src["names"], lanes, start_s, end_s, format)
 
 
 def _player_resource_html() -> str:
@@ -500,6 +546,78 @@ def find_noise_sample(audio: str | None = None, project_dir: str | None = None, 
     return "\n".join(lines)
 
 
+def _denoise_report(res: dict, src: "pathlib.Path", project_dir: str | None, label: str) -> str:
+    import pathlib
+
+    import soundfile as sf
+
+    def rms(p):
+        x, _ = sf.read(p, always_2d=True)
+        return 20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-12)
+
+    lines = [f"{label}{' (cached)' if res.get('cached') else ''}"
+             + (f" in {res['seconds']:.0f}s" if res.get("seconds") else "") + f" ({res['model']})",
+             f"clean: {res['output']}  (RMS {rms(res['output']):.1f} dBFS; input {rms(src):.1f})"]
+    if res.get("noise"):
+        lines.append(f"removed noise: {res['noise']}  (RMS {rms(res['noise']):.1f} dBFS) - listen to it: notes or "
+                     "words in it mean the model took some of the wanted sound")
+    lines.append("Timing and length are unchanged, so a backing made from the original still lines up.")
+    if project_dir:
+        _open(project_dir).set_source(res["output"], f"{label} of {src.name}")
+        lines.append(f"project {project_dir} now uses {pathlib.Path(res['output']).name} (detection re-runs on next call)")
+    return "\n".join(lines)
+
+
+@tool
+def denoise_music(audio: str | None = None, project_dir: str | None = None, strength: str = "normal",
+                  output: str | None = None, format: str = "wav") -> str:
+    """Remove background noise from music with a local AI model (Mel-Band Roformer denoise by aufr33,
+    trained on music): hiss, hum, room noise, crackle, fan/traffic - including noise that changes over time,
+    which preprocess_audio's FFT denoiser cannot follow, and with no noise-only stretch needed.
+
+    audio: the file. project_dir: use the clean file as that project's audio (detection re-runs); without
+    audio, the project's current audio is denoised. strength: 'normal' or 'aggressive' (removes more hiss;
+    check the result for dulled cymbals/strings). Writes <name>_denoised.<format> (wav | flac | mp3) and
+    <name>_denoised_noise.<format> (what was removed) next to the input, in the project folder, or at output.
+    Takes about 1.5x the audio length on an Apple M2 GPU (a 4-min song ~6 min), cached afterwards; the
+    first run downloads the model (~0.9 GB). Needs audio-separator (the error says how to install it).
+    Not for spoken voice: use denoise_speech."""
+    import pathlib
+
+    from .denoise import default_output, denoise_music as run
+
+    if not audio and not project_dir:
+        raise ValueError("give audio and/or project_dir")
+    src = _audio_path(audio) if audio else _open(project_dir).source
+    dst = pathlib.Path(output).expanduser().resolve() if output else default_output(
+        src, _open(project_dir).dir if project_dir else None, format)
+    res = run(src, dst, strength, log=_log)
+    return _denoise_report(res, src, project_dir, f"music denoised ({strength})")
+
+
+@tool
+def denoise_speech(audio: str, output: str | None = None, reduction_db: float | None = None,
+                   post_filter: bool = False, format: str = "wav") -> str:
+    """Remove background noise from spoken voice (voice memos, interviews, talking over a recording) with a
+    local AI model, DeepFilterNet 3: fans, traffic, hum, room noise, keyboard, chatter. Optional tool - it is
+    trained on speech and also removes instruments and music, so do not use it on a song or a solo
+    instrument (use denoise_music).
+
+    reduction_db: limit how much noise is removed (e.g. 15-25 keeps a natural room sound; default: all).
+    post_filter: extra suppression between words (cleaner pauses, slightly thinner voice).
+    Writes <name>_denoised.<format> (wav | flac | mp3) and <name>_denoised_noise.<format> (what was removed)
+    next to the input, or at output. Faster than real time on a CPU; downloads the deep-filter program
+    (~28 MB) on first use."""
+    import pathlib
+
+    from .denoise import default_output, denoise_speech as run
+
+    src = _audio_path(audio)
+    dst = pathlib.Path(output).expanduser().resolve() if output else default_output(src, None, format)
+    res = run(src, dst, reduction_db, post_filter, log=_log)
+    return _denoise_report(res, src, None, "speech denoised")
+
+
 @tool
 def set_source(project_dir: str, audio: str) -> str:
     """Make a project use another audio file (e.g. a stem or a preprocessed version of the recording).
@@ -574,6 +692,47 @@ def pitch_classes(project_dir: str, first_bar: int = 1, last_bar: int = 8) -> st
         bnote = freq.top_notes({NOTE_NAMES[i]: float(v) for i, v in enumerate(bass)}, 1)
         out.append(f"{r['bar']} | {r['chord']} | {notes} | {bnote} | {' '.join(missing) or '-'} | {' '.join(extra) or '-'}")
     return "\n".join(out)
+
+
+@tool
+def export_mix(project_dir: str | None = None, audio: str | None = None, which: str = "split",
+               lanes: dict[str, dict] | list[dict] | None = None, start_s: float | None = None,
+               end_s: float | None = None, format: str = "wav") -> CallToolResult:
+    """Export a mixdown of a multi-track file as a stereo audio file, rendered from the original quality
+    (same mixer as the player card: volume, mute, solo, equal-power pan per track).
+
+    project_dir + which='split' (default): tracks 'recording' and 'backing'. Or audio=<file>: one track per
+    channel ('track1', 'track2', ...). lanes: settings per track, by name, e.g.
+    {"recording": {"volume": 1.0, "pan": 0}, "backing": {"volume": 0.7, "pan": 0, "mute": false, "solo": false}}
+    (volume 0-1.5, pan -1 left .. 1 right). Missing tracks: volume 1, centred. start_s/end_s: export only a
+    section. format: wav (24-bit) | flac | mp3 (320k). The file is written next to the project / audio.
+    """
+    from .preprocess import probe
+
+    if bool(project_dir) == bool(audio):
+        raise ValueError("give either project_dir or audio")
+    if project_dir:
+        p = _open(project_dir)
+        files = {"split": f"{p.name}_split.wav"}
+        if which not in files:
+            raise ValueError("which must be 'split' (the multi-track file of a project); use audio=<file> otherwise")
+        src = p.dir / files[which]
+        if not src.exists():
+            p.render()
+        names, out_dir, stem = ["recording", "backing"], p.dir, src.stem
+    else:
+        src = _audio_path(audio)
+        ch = probe(src)["channels"] or 1
+        names, out_dir, stem = [f"track{i + 1}" for i in range(ch)], src.parent, src.stem.replace(" ", "_")
+    if isinstance(lanes, dict):
+        unknown = set(lanes) - set(names)
+        if unknown:
+            raise ValueError(f"unknown track(s) {sorted(unknown)}; tracks are {names}")
+        settings = [lanes.get(n, {}) for n in names]
+    else:
+        settings = list(lanes or [])
+        settings += [{}] * (len(names) - len(settings))
+    return _export(src, out_dir, stem, names, settings[:len(names)], start_s, end_s, format)
 
 
 def main() -> None:

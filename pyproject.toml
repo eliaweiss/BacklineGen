@@ -20,6 +20,7 @@ dependencies = [
 backlinegen = "backlinegen.cli:main"
 backlinegen-stems = "backlinegen.separate:main"
 backlinegen-mcp = "backlinegen.server:main"
+backlinegen-denoise = "backlinegen.denoise:main"   # AI denoise: needs audio-separator (music) / downloads deep-filter (speech)
 
 [project.optional-dependencies]
 stems = ["demucs>=4.1"]   # stem separation (Meta, MIT): backlinegen-stems, backlinegen --isolate

@@ -1,6 +1,6 @@
 ---
 name: backlinegen
-description: Build a MIDI backing track (bass, keys, drums) that follows a solo guitar or piano recording - its free tempo, bars and chords - with the BacklineGen MCP tools, then review and fix the analysis (meter, downbeat, beat-grid drift, odd bars, chords) and render a mix. Also covers stem separation (Demucs), FFmpeg audio preprocessing and native frequency analysis (tuning, notes per bar, spectrum). Use when the user asks for a backing track, backline, accompaniment or play-along for a recording, to isolate an instrument from a song, to clean up / normalise audio, or to check tuning and which notes sound.
+description: Build a MIDI backing track (bass, keys, drums) that follows a solo guitar or piano recording - its free tempo, bars and chords - with the BacklineGen MCP tools, then review and fix the analysis (meter, downbeat, beat-grid drift, odd bars, chords) and render a mix. Also covers stem separation (Demucs), FFmpeg audio preprocessing, local AI noise reduction (music and speech) and native frequency analysis (tuning, notes per bar, spectrum). Use when the user asks for a backing track, backline, accompaniment or play-along for a recording, to isolate an instrument from a song, to clean up / normalise audio, to remove hiss or background noise (music or speech), or to check tuning and which notes sound.
 ---
 
 # BacklineGen: backing tracks for free-tempo recordings
@@ -28,10 +28,13 @@ their recording, right = backing) at specific times, and to tell you how they co
 | `render(project_dir, style?, keys_program?, bass_program?, ...)` | write `.mid` + `_backing.wav`, `_mix.wav`, `_split.wav` |
 | `project_info(project_dir)` | current settings and files |
 | `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch, **Open in tab** button that continues in a full browser tab); `which` = mix, split (two lanes: recording / backing, with a **mixer** behind the Mixer button: volume, mute, solo, pan per lane), backing, source, bass, keys, drums |
+| `export_mix(project_dir, lanes?, start_s?, end_s?, format?)` | render a mixdown of the split file (tracks `recording`, `backing`: volume 0-1.5, pan -1..1, mute, solo) from the original audio to wav/flac/mp3, optionally one section (use the chart's bar times). The player card's mixer has the same export as a button |
 | `separate_stems(audio, stem?, model?, project_dir?, use_stem?)` | split a full-band song with Demucs (guitar, piano, vocals, bass, drums, other); optionally make a stem the project's audio |
 | `audio_info(audio)` | ffprobe + loudness: format, duration, rate, channels, LUFS, true peak, clipping risk |
 | `preprocess_audio(audio, ..., project_dir?)` | one FFmpeg pass: trim, mono, resample, high/low-pass, denoise (strength `denoise_db`, or learned from a noise sample `noise_start_s`/`noise_duration_s`), gain, loudness/peak normalise, pitch shift (cents), tempo, fades |
 | `find_noise_sample(audio or project_dir, min_duration_s?, count?)` | quietest steady stretches (candidate noise samples) with level, steadiness, flatness and a verdict (plain hiss vs ringing notes/hum vs playing) |
+| `denoise_music(audio and/or project_dir, strength?, output?, format?)` | local AI denoiser trained on music (Mel-Band Roformer, `normal` / `aggressive`): hiss, hum, room, changing background noise; no noise sample needed; writes the clean file + `_noise` (what was removed); with `project_dir` the clean file becomes the project's audio. ~1.5x the audio length on an M2 |
+| `denoise_speech(audio, reduction_db?, post_filter?, output?)` | optional: local AI denoiser for spoken voice (DeepFilterNet 3), fast; removes instruments too - never on music |
 | `set_source(project_dir, audio)` | point a project at another file (stem / preprocessed); detection re-runs |
 | `frequency_analysis(audio or project_dir, start_s?, end_s?)` | native C spectrum (clang -O3): tuning in cents, peaks with note names, band energies, centroid/rolloff/flatness, pitch classes (full + bass) |
 | `pitch_classes(project_dir, first_bar, last_bar)` | which notes sound in each bar next to the chart chord: missing chord tones, strong non-chord notes, bass note |
@@ -64,6 +67,17 @@ If the tools are missing, the same engine is available as a CLI: `backlinegen so
      and use the plain `denoise=true` instead: a sample with music in it removes part of the music.
      When it matters, let the user confirm the stretch is only hiss with `audio_player(audio,
      start_s, end_s)`, and let them compare before/after.
+   - **AI noise reduction** (`denoise_music`): when the noise changes over time (traffic, fans,
+     crowd, crackle), when there is no noise-only stretch, or when the FFmpeg denoiser leaves too
+     much or sounds watery. Start with `strength="normal"`; use `"aggressive"` for heavy hiss. It is
+     slow (a 4-min song takes ~6 min, cached afterwards, first use downloads ~0.9 GB), so say so
+     before running it on a long file, or try a 30 s section first (`preprocess_audio(start_s,
+     duration_s)` -> `denoise_music` on that file). Then let the user listen to the clean file and to
+     the `_noise` file: notes in the noise file mean music was removed -> go back to `normal` or the
+     FFmpeg denoiser. If audio-separator is missing, the error gives the one install command; pass it
+     on to the user rather than running it unasked.
+   - `denoise_speech` only for spoken voice (a voice memo, a spoken intro, an interview); it
+     removes instruments, so never use it on the recording to back.
 3. `analyze` with the meter if known (`meter="auto"` otherwise).
 4. `diagnose`. Read it fully (see "Reading the report").
 5. **Fix timing first**, in this order: meter -> downbeat (`phase`) -> drift (`anchors`) ->
