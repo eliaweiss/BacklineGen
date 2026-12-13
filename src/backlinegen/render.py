@@ -15,7 +15,7 @@ SOUNDFONT_URL = "https://github.com/mrbumpy409/GeneralUser-GS/raw/main/GeneralUs
 
 
 def cache_dir() -> pathlib.Path:
-    d = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "ai-midi-backtrack"
+    d = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "backlinegen"
     d.mkdir(parents=True, exist_ok=True)
     return d
 

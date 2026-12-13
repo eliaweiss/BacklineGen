@@ -6,9 +6,9 @@ import types
 import numpy as np
 import pytest
 import soundfile as sf
-from ai_midi_backtrack import separate as sep_mod
-from ai_midi_backtrack.audio import is_url
-from ai_midi_backtrack.separate import model_for, separate
+from backlinegen import separate as sep_mod
+from backlinegen.audio import is_url
+from backlinegen.separate import model_for, separate
 
 SR = 8000
 SOURCES = ("drums", "bass", "guitar", "other")

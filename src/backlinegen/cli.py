@@ -1,4 +1,4 @@
-"""backtrack: solo guitar/piano recording -> MIDI backing track (bass, keys, drums) + mix."""
+"""backlinegen: solo guitar/piano recording -> MIDI backing track (bass, keys, drums) + mix."""
 
 import argparse
 import json
@@ -25,11 +25,11 @@ def log(msg: str) -> None:
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(
-        prog="backtrack",
+        prog="backlinegen",
         description="Turn a solo guitar or piano recording into a MIDI backing track that follows "
                     "its tempo, bars and chords, and mix it with the recording.")
     p.add_argument("input", help="audio file (mp3, wav, m4a, flac, ...) or a YouTube / yt-dlp URL")
-    p.add_argument("-o", "--out-dir", help="output folder (default: <input name>_backtrack)")
+    p.add_argument("-o", "--out-dir", help="output folder (default: <input name>_backline)")
     p.add_argument("--isolate", metavar="STEM",
                    help="first separate STEM (guitar, piano, vocals, bass, ...) from a full mix with Demucs "
                         "and build the backing for it; stems go to <out>/stems (needs the [stems] extra)")
@@ -66,7 +66,7 @@ def main(argv=None) -> None:
     if not src.exists():
         raise SystemExit(f"not found: {src}")
     stem = src.stem.replace(" ", "_")
-    out = pathlib.Path(args.out_dir or f"{stem}_backtrack").resolve()
+    out = pathlib.Path(args.out_dir or f"{stem}_backline").resolve()
     out.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
 

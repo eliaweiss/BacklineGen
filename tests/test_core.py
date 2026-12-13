@@ -4,10 +4,10 @@ import mido
 import numpy as np
 import pytest
 
-from ai_midi_backtrack.arrange import STYLES, arrange, keys_voicing
-from ai_midi_backtrack.chords import Chord, bar_cell, parse_cell, parse_harte, parse_name
-from ai_midi_backtrack.meter import change_scores, find_phase, parse_meter, template
-from ai_midi_backtrack.midi import build_midi, grid_time, note_on_times
+from backlinegen.arrange import STYLES, arrange, keys_voicing
+from backlinegen.chords import Chord, bar_cell, parse_cell, parse_harte, parse_name
+from backlinegen.meter import change_scores, find_phase, parse_meter, template
+from backlinegen.midi import build_midi, grid_time, note_on_times
 
 
 @pytest.mark.parametrize("name,root,quality,bass", [

@@ -1,9 +1,9 @@
 """Stem separation with Demucs: split a song into vocals, drums, bass, guitar, piano, other.
 
-    backtrack-stems "song.mp3"                       # 6 stems with htdemucs_6s
-    backtrack-stems "https://youtu.be/..."           # download with yt-dlp, then separate
-    backtrack-stems song.mp3 --two-stems guitar      # guitar + no_guitar (the song without it)
-    backtrack-stems song.mp3 -m htdemucs_ft          # 4 stems, best quality, ~4x slower
+    backlinegen-stems "song.mp3"                       # 6 stems with htdemucs_6s
+    backlinegen-stems "https://youtu.be/..."           # download with yt-dlp, then separate
+    backlinegen-stems song.mp3 --two-stems guitar      # guitar + no_guitar (the song without it)
+    backlinegen-stems song.mp3 -m htdemucs_ft          # 4 stems, best quality, ~4x slower
 
 Results are cached in <out>/stems.json; running again with the same input and settings is instant.
 """
@@ -100,7 +100,7 @@ def write_audio(path: pathlib.Path, y: np.ndarray, sr: int) -> None:
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(
-        prog="backtrack-stems",
+        prog="backlinegen-stems",
         description="Split a song (file or YouTube URL) into stems with Demucs: "
                     "vocals, drums, bass, guitar, piano, other.")
     p.add_argument("input", help="audio file, or a YouTube / yt-dlp URL")

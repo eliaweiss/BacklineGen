@@ -1,5 +1,5 @@
 [project]
-name = "ai-midi-backtrack"
+name = "backlinegen"
 version = "0.1.0"
 description = "Turn a solo guitar or piano recording into a MIDI backing track (bass, keys, drums) that follows its tempo, bars and chords. Runs locally, no LLM."
 readme = "README.md"
@@ -16,11 +16,11 @@ dependencies = [
 ]
 
 [project.scripts]
-backtrack = "ai_midi_backtrack.cli:main"
-backtrack-stems = "ai_midi_backtrack.separate:main"
+backlinegen = "backlinegen.cli:main"
+backlinegen-stems = "backlinegen.separate:main"
 
 [project.optional-dependencies]
-stems = ["demucs>=4.1"]   # stem separation (Meta, MIT): backtrack-stems, backtrack --isolate
+stems = ["demucs>=4.1"]   # stem separation (Meta, MIT): backlinegen-stems, backlinegen --isolate
 
 [dependency-groups]
 dev = ["pytest>=8"]
@@ -30,7 +30,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ai_midi_backtrack"]
+packages = ["src/backlinegen"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

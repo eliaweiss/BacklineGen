@@ -1,4 +1,4 @@
-# ai-midi-backtrack
+# BacklineGen
 
 Turn a **solo guitar or piano recording** into a **MIDI backing track** — bass, keys and drums —
 that follows the recording's **own tempo, bars and chords**, and mix it back with the recording.
@@ -11,11 +11,11 @@ that follows the recording's **own tempo, bars and chords**, and mix it back wit
   recognition) plus plain code. Everything is MIT-licensed.
 
 ```bash
-backtrack "my song.mp3" --meter 4
+backlinegen "my song.mp3" --meter 4
 ```
 
 ```
-my_song_backtrack/
+my_song_backline/
   my_song_backing.mid      # 3 tracks (Bass, Keys, Drums) + tempo map + chord markers
   my_song_backing.wav      # rendered backing
   my_song_mix.wav          # your recording + backing
@@ -36,12 +36,12 @@ brew install ffmpeg fluid-synth
 # Debian/Ubuntu
 sudo apt install ffmpeg fluidsynth
 
-git clone https://github.com/<you>/ai-midi-backtrack.git
-cd ai-midi-backtrack
+git clone https://github.com/<you>/BacklineGen.git
+cd BacklineGen
 uv venv && uv pip install -e .        # or: python -m venv .venv && .venv/bin/pip install -e .
 ```
 
-Optional, for stem separation (`backtrack-stems`, `--isolate`):
+Optional, for stem separation (`backlinegen-stems`, `--isolate`):
 
 ```bash
 uv pip install -e ".[stems]"          # adds Demucs; YouTube URLs also need yt-dlp (brew install yt-dlp)
@@ -53,35 +53,35 @@ are downloaded and cached.
 ## Use
 
 ```bash
-backtrack song.mp3                      # meter auto-detected (best effort)
-backtrack song.mp3 --meter 3+2          # say how the bar is grouped: 4, 3, 6/8, 3+2, 2+2+3 ...
-backtrack song.mp3 --style sparse       # basic | sparse | driving
-backtrack song.mp3 --keys-program 4     # GM program for keys (4 = electric piano)
-backtrack song.mp3 --stems              # also bass / keys / drums as separate files
-backtrack song.mp3 --no-render          # MIDI only (use your own instruments in a DAW)
-backtrack song.mp3 --chord-rate group   # one chord per beat group (auto/bar/group)
-backtrack song.mp3 --phase 2            # beat index (0-based) of the first "1" if detection is off
-backtrack band.mp3 --isolate guitar     # full-band song: separate the guitar first, back it up
-backtrack "https://youtu.be/..."        # any yt-dlp URL works as input
+backlinegen song.mp3                      # meter auto-detected (best effort)
+backlinegen song.mp3 --meter 3+2          # say how the bar is grouped: 4, 3, 6/8, 3+2, 2+2+3 ...
+backlinegen song.mp3 --style sparse       # basic | sparse | driving
+backlinegen song.mp3 --keys-program 4     # GM program for keys (4 = electric piano)
+backlinegen song.mp3 --stems              # also bass / keys / drums as separate files
+backlinegen song.mp3 --no-render          # MIDI only (use your own instruments in a DAW)
+backlinegen song.mp3 --chord-rate group   # one chord per beat group (auto/bar/group)
+backlinegen song.mp3 --phase 2            # beat index (0-based) of the first "1" if detection is off
+backlinegen band.mp3 --isolate guitar     # full-band song: separate the guitar first, back it up
+backlinegen "https://youtu.be/..."        # any yt-dlp URL works as input
 ```
 
 ### Stem separation
 
-`backtrack-stems` splits a song into stems with [Demucs](https://github.com/adefossez/demucs)
+`backlinegen-stems` splits a song into stems with [Demucs](https://github.com/adefossez/demucs)
 (drums, bass, vocals, guitar, piano, other):
 
 ```bash
-backtrack-stems song.mp3                        # 6 stems -> song_stems/*.wav (htdemucs_6s)
-backtrack-stems "https://youtu.be/..."          # download with yt-dlp, then separate
-backtrack-stems song.mp3 --two-stems guitar     # guitar.wav + no_guitar.wav (the song without it)
-backtrack-stems song.mp3 -m htdemucs_ft -f mp3  # 4 stems, best quality (~4x slower), as mp3
+backlinegen-stems song.mp3                        # 6 stems -> song_stems/*.wav (htdemucs_6s)
+backlinegen-stems "https://youtu.be/..."          # download with yt-dlp, then separate
+backlinegen-stems song.mp3 --two-stems guitar     # guitar.wav + no_guitar.wav (the song without it)
+backlinegen-stems song.mp3 -m htdemucs_ft -f mp3  # 4 stems, best quality (~4x slower), as mp3
 ```
 
 All stems share one gain, so they still add up to the song. Results are cached in `stems.json`;
 re-running with the same input and settings is instant. A 3-minute song takes about 2 minutes on
 a laptop CPU (`--device mps` / `cuda` if your torch build supports it).
 
-`backtrack --isolate guitar` does the same as `--two-stems guitar` into `<out>/stems/`, then uses
+`backlinegen --isolate guitar` does the same as `--two-stems guitar` into `<out>/stems/`, then uses
 the isolated guitar as the recording for detection and for the mix. `no_guitar.wav` is there too
 if you want to play along with the original band.
 
