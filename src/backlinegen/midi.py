@@ -51,7 +51,7 @@ def build_midi(notes: list[Note], grid: np.ndarray, bars: list[tuple[int, int]],
         ev = [(0, mido.MetaMessage("track_name", name=name.capitalize()))]
         if prog is not None:
             ev.append((0, mido.Message("program_change", channel=ch, program=prog)))
-            if tuning_cents:
+            if tuning_cents and name != "drums":
                 bend = int(round(max(-200.0, min(200.0, tuning_cents)) / 200 * 8192))
                 ev.append((0, mido.Message("pitchwheel", channel=ch, pitch=max(-8192, min(8191, bend)))))
         for nt in notes:

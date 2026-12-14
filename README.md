@@ -65,7 +65,7 @@ are downloaded and cached.
 ```bash
 backlinegen song.mp3                      # meter auto-detected (best effort)
 backlinegen song.mp3 --meter 3+2          # say how the bar is grouped: 4, 3, 6/8, 3+2, 2+2+3 ...
-backlinegen song.mp3 --style sparse       # basic | sparse | driving
+backlinegen song.mp3 --style sparse       # basic | sparse | driving | son
 backlinegen song.mp3 --keys-program 4     # GM program for keys (4 = electric piano)
 backlinegen song.mp3 --stems              # also bass / keys / drums as separate files
 backlinegen song.mp3 --no-render          # MIDI only (use your own instruments in a DAW)

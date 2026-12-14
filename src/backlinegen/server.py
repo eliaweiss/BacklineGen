@@ -501,7 +501,7 @@ def render(project_dir: str, style: str | None = None, keys_program: int | None 
            count_in: bool | None = None, tuning_cents: float | None = None, stems: bool = False) -> str:
     """Write the MIDI backing and render audio: <name>_backing.mid (Bass/Keys/Drums + tempo map that follows
     the recording), _backing.wav, _mix.wav (recording + backing), _split.wav (left recording / right backing).
-    style: basic | sparse | driving. keys_program / bass_program: General MIDI program numbers
+    style: basic | sparse | driving | son (syncopated: the mid-bar chord lands on the "and" of 2) | bossa (bossa nova: clave comping, side stick, root-fifth bass). keys_program / bass_program: General MIDI program numbers
     (keys 0 piano, 4 e-piano, 48 strings; bass 32 acoustic, 33 finger, 34 pick). tuning_cents: detune
     bass/keys; by default the backing matches the recording's measured tuning (pass 0 for A440).
     stems: also one wav per instrument. After rendering, ask the user to listen to the split file."""

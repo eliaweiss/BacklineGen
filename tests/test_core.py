@@ -130,3 +130,17 @@ def test_bass_line_walk_up():
     assert [(s, p) for s, p, _ in bass] == [(0, 31), (1, 33), (2, 35), (3, 36), (4, 36), (5, 31), (8, 36)]
     assert bass[5][2] == 2.85 and bass[6][2] == 1.85  # '-' holds the note
     assert any(n.track == "keys" for n in notes)       # keys still follow the chords
+
+
+def test_son_style_anticipates_the_mid_bar_chord():
+    # Dm F in 4/4: F lands on the "and" of 2 (beat 1.5), tied over beat 3, in bass, keys and kick.
+    notes = arrange([parse_cell("Dm F", 2)], [(0, [2, 2])], STYLES["son"], humanize=0)
+    bass = sorted((n.start, n.pitch % 12) for n in notes if n.track == "bass")
+    assert bass[0] == (0.0, 2)          # D on 1
+    assert bass[1] == (1.5, 5)          # F on the "and" of 2
+    assert bass[2] == (3.0, 0)          # C (fifth of F) on 4
+    keys_starts = sorted({n.start for n in notes if n.track == "keys"})
+    assert keys_starts == [0.0, 1.5]
+    assert all(n.end <= 4 for n in notes if n.track == "keys")
+    kicks = sorted(n.start for n in notes if n.track == "drums" and n.pitch == 36)
+    assert kicks == [0.0, 1.5]

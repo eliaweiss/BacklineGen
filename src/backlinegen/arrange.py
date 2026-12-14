@@ -28,17 +28,33 @@ class Note:
 
 @dataclass(frozen=True)
 class Style:
-    bass: str    # "root-fifth" | "whole" | "eighths"
-    keys: str    # "stabs" | "pad" | "none"
-    drums: str   # "groove" | "light" | "none"
+    bass: str    # "root-fifth" | "whole" | "eighths" | "son"
+    keys: str    # "stabs" | "pad" | "son" | "none"
+    drums: str   # "groove" | "light" | "son" | "none"
     snare: int   # GM drum note for the backbeat: 37 side stick, 38 snare
+    kit: int | None = None  # GM drum kit (program on channel 10), e.g. 40 brushes; None = standard
+    soft: float = 1.0       # velocity scale for the whole style (lower = softer, mellower attack)
 
 
 STYLES = {
     "basic": Style(bass="root-fifth", keys="stabs", drums="groove", snare=37),
     "sparse": Style(bass="whole", keys="pad", drums="light", snare=37),
     "driving": Style(bass="eighths", keys="stabs", drums="groove", snare=38),
+    # Son / Latin: every group after the first arrives half a beat early (on the "and" before it,
+    # e.g. the "and" of 2 in 4/4), tied over the strong beat; bass adds the fifth on the group's last beat.
+    "son": Style(bass="son", keys="son", drums="son", snare=37),
+    # Bossa nova: bass root-fifth in dotted quarter + eighth, keys and side stick on the bossa clave
+    # (a two-bar figure: 1, &2, 4 | 2, &3), soft kick under the bass, straight soft eighths on the hat.
+    "bossa": Style(bass="bossa", keys="bossa", drums="bossa", snare=37, kit=40, soft=0.6),
 }
+
+# Bossa clave over two 4-beat bars (beats from the bar start): bar A, then bar B.
+BOSSA_CLAVE = ([0.0, 1.5, 3.0], [1.0, 2.5])
+
+
+def anticipated_starts(grouping: list[int]) -> list[float]:
+    """Where each group sounds in the son style: the first on the downbeat, the others half a beat early."""
+    return [float(s) if i == 0 else s - 0.5 for i, s in enumerate(group_starts(grouping))]
 
 KICK, HAT, CRASH = 36, 42, 49
 
@@ -138,7 +154,7 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
     last_bass = None
 
     def vel(v):
-        return int(np.clip(v + rng.integers(-humanize, humanize + 1), 1, 127))
+        return int(np.clip(v * style.soft + rng.integers(-humanize, humanize + 1), 1, 127))
 
     def add(track, pitch, b0, pos, length, v):
         notes.append(Note(track, pitch, b0 + pos, b0 + pos + length, vel(v)))
@@ -146,6 +162,8 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
     for k_bar, (gcs, (b0, grouping)) in enumerate(zip(chords, bars)):
         n = sum(grouping)
         starts = group_starts(grouping)
+        ant = anticipated_starts(grouping)
+        ant_end = ant[1:] + [float(n)]  # where each anticipated group's sound ends
         line = bass_lines[k_bar] if bass_lines and k_bar < len(bass_lines) else None
         if line is not None:
             pitches = bass_line_pitches(line, last_bass)
@@ -164,6 +182,7 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
             was_silent = True
             continue
 
+        group_voicings: dict[int, list[int]] = {}
         for i, (s, g, ch) in enumerate(zip(starts, grouping, gcs)):
             if ch is None:
                 continue
@@ -187,10 +206,30 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
             elif style.bass == "whole" and changed:
                 add("bass", root, b0, s, run - 0.2, 95)
                 last_bass = root
+            elif style.bass == "son":
+                pitch = root if changed else fifth
+                last_beat = s + g - 1
+                if i > 0 and g >= 2:
+                    add("bass", pitch, b0, ant[i], last_beat - ant[i] - 0.1, 100)
+                    add("bass", fifth, b0, last_beat, ant_end[i] - last_beat - 0.15, 88)
+                    last_bass = fifth
+                else:
+                    add("bass", pitch, b0, ant[i], ant_end[i] - ant[i] - 0.1, 100 if i == 0 else 94)
+                    last_bass = pitch
             elif style.bass == "eighths":
                 for k in range(2 * g):
                     add("bass", root, b0, s + k / 2, 0.45, 100 if k == 0 else 76)
                 last_bass = root
+            elif style.bass == "bossa":
+                # dotted quarter on the group start, an eighth on its "and" before the next group:
+                # root then fifth on a new chord; fifth then root when the chord continues
+                first, second = (root, fifth) if changed else (fifth, root)
+                if g >= 2:
+                    add("bass", first, b0, s, 1.4, 76 if i == 0 else 70)
+                    add("bass", second, b0, s + g - 0.5, 0.4, 60)
+                else:
+                    add("bass", first, b0, s, g - 0.15, 72)
+                last_bass = second if g >= 2 else first
 
             # Keys
             if changed:
@@ -205,9 +244,27 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
                 for pos, length, v in hits:
                     for jj, p in enumerate(voicing):
                         add("keys", p, b0, pos, length, v - 4 * jj)
+            elif style.keys == "son":
+                for jj, p in enumerate(voicing):
+                    add("keys", p, b0, ant[i], ant_end[i] - ant[i] - 0.15, (74 if i == 0 else 80) - 4 * jj)
             elif style.keys == "pad" and changed:
                 for jj, p in enumerate(voicing):
                     add("keys", p, b0, s, run - 0.1, 64 - 3 * jj)
+            elif style.keys == "bossa":
+                group_voicings[i] = voicing
+
+        if style.keys == "bossa":
+            # short chords on the clave; a hit half a beat before a group start already plays
+            # that group's chord (the bossa anticipation)
+            for pos in BOSSA_CLAVE[k_bar % 2]:
+                if pos >= n:
+                    continue
+                i_at = max(i for i, s in enumerate(starts) if s <= pos + 0.5)
+                v_at = group_voicings.get(i_at) or group_voicings.get(max(group_voicings, default=None))
+                if not v_at:
+                    continue
+                for jj, p in enumerate(v_at):
+                    add("keys", p, b0, pos, 0.45 if pos % 1 else 0.85, (72 if pos == 0 else 66) - 3 * jj)
 
         # Drums (bar level)
         if style.drums == "groove":
@@ -218,12 +275,30 @@ def arrange(chords: list[list[Chord | None]], bars: list[tuple[int, list[int]]],
             for k in range(n):
                 add("drums", HAT, b0, k, 0.25, 70 if k in starts else 58)
                 add("drums", HAT, b0, k + 0.5, 0.25, 38)
+        elif style.drums == "son":
+            for i, (a, s, g) in enumerate(zip(ant, starts, grouping)):
+                add("drums", KICK, b0, a, 0.25, 92 if i == 0 else 108)  # accent on the anticipation
+            add("drums", style.snare, b0, n - 1, 0.25, 80)
+            for k in range(n):
+                add("drums", HAT, b0, k, 0.25, 66 if k in starts else 54)
+                add("drums", HAT, b0, k + 0.5, 0.25, 44)
+        elif style.drums == "bossa":
+            for s, g in zip(starts, grouping):
+                add("drums", KICK, b0, s, 0.25, 74)
+                if g >= 2:
+                    add("drums", KICK, b0, s + g - 0.5, 0.25, 56)
+            for pos in BOSSA_CLAVE[k_bar % 2]:
+                if pos < n:
+                    add("drums", style.snare, b0, pos, 0.25, 72)
+            for k in range(n):
+                add("drums", HAT, b0, k, 0.25, 50)
+                add("drums", HAT, b0, k + 0.5, 0.25, 36)
         elif style.drums == "light":
             add("drums", KICK, b0, 0, 0.25, 100)
             add("drums", style.snare, b0, n - 1, 0.25, 70)
             for k in range(n):
                 add("drums", HAT, b0, k, 0.25, 48)
-        if was_silent and style.drums != "none":
+        if was_silent and style.drums not in ("none", "bossa"):
             add("drums", CRASH, b0, 0, 1.0, 90)  # mark the entry after silence / count-in
         was_silent = False
     return notes

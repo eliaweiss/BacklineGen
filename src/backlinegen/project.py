@@ -369,7 +369,8 @@ class Project:
             if label != prev:
                 markers.append((b0, f"bar {r['bar']}: {label}"))
                 prev = label
-        mid = build_midi(notes, lay.grid, lay.bars, markers, {"bass": s.bass_program, "keys": s.keys_program},
+        mid = build_midi(notes, lay.grid, lay.bars, markers, {"bass": s.bass_program, "keys": s.keys_program,
+                          **({"drums": STYLES[s.style].kit} if STYLES[s.style].kit is not None else {})},
                          self.backing_tuning())
         path = self.dir / f"{self.name}_backing.mid"
         mid.save(path)
