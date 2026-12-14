@@ -1,9 +1,10 @@
-"""Mixdown of a multi-lane file (e.g. the split file: recording | backing) to a stereo file.
+"""Mixdown to a stereo file, of a multi-lane file (e.g. the split file: recording | backing; one lane
+per channel) or of several files played together (one lane per file, mono or stereo).
 
-Matches the player's Web Audio mixer, so the export sounds like what was heard:
-each lane is one channel of the source, with volume, mute, solo and equal-power pan
-(the StereoPannerNode law for a mono input: L = cos(x*pi/2), R = sin(x*pi/2), x = (pan+1)/2).
-Rendered from the original full-quality file, at the original speed.
+Matches the player's Web Audio mixer, so the export sounds like what was heard: volume, mute, solo
+and the StereoPannerNode pan law - for a mono lane equal-power: L = cos(x*pi/2), R = sin(x*pi/2),
+x = (pan+1)/2; for a stereo lane a balance that keeps both channels at centre (see _pan_stereo).
+Rendered from the original full-quality files, at the original speed.
 """
 
 import hashlib
@@ -67,6 +68,48 @@ def describe(lanes: list[Lane], names: list[str]) -> str:
     return ", ".join(parts)
 
 
+def _audible(lanes: list[Lane]) -> list[bool]:
+    any_solo = any(l.solo for l in lanes)
+    return [not (l.mute or (any_solo and not l.solo)) for l in lanes]
+
+
+def _pan_stereo(x: np.ndarray, pan: float) -> np.ndarray:
+    """StereoPannerNode on a stereo input (Web Audio spec): pan left moves the right channel into the
+    left one, pan right the other way; centre leaves both channels as they are."""
+    p = pan + 1 if pan <= 0 else pan
+    gl, gr = math.cos(p * math.pi / 2), math.sin(p * math.pi / 2)
+    left, right = x[:, 0], x[:, 1]
+    if pan <= 0:
+        return np.stack([left + right * gl, right * gr], 1)
+    return np.stack([left * gl, right + left * gr], 1)
+
+
+def mix_signals(signals: list[np.ndarray], lanes: list[Lane]) -> np.ndarray:
+    """Stereo mix (n, 2) of one signal per lane, each (n, 1) mono or (n, 2) stereo, all the same length."""
+    n = len(signals[0]) if signals else 0
+    y = np.zeros((n, 2))
+    for x, l, on in zip(signals, lanes, _audible(lanes)):
+        if not on or l.volume <= 0:
+            continue
+        x = x.astype(np.float64)
+        if x.shape[1] == 1:
+            g = (l.pan + 1) / 2
+            y += x[:, :1] * [math.cos(g * math.pi / 2), math.sin(g * math.pi / 2)] * l.volume
+        else:
+            y += _pan_stereo(x[:, :2], l.pan) * l.volume
+    return y.astype(np.float32)
+
+
+def _section(x: np.ndarray, sr: int, start_s: float | None, end_s: float | None) -> np.ndarray:
+    if start_s is None and end_s is None:
+        return x
+    a = int(max(0.0, start_s or 0.0) * sr)
+    b = int(end_s * sr) if end_s is not None else len(x)
+    if b - a < int(0.05 * sr):
+        raise ValueError("selection is too short")
+    return x[a:b]
+
+
 def export(src: pathlib.Path, lanes: list[Lane], out_dir: pathlib.Path, stem: str, names: list[str] | None = None,
            start_s: float | None = None, end_s: float | None = None, fmt: str = "wav") -> dict:
     """Mixes the channels of `src` (one lane per channel) to stereo and writes the file.
@@ -79,23 +122,40 @@ def export(src: pathlib.Path, lanes: list[Lane], out_dir: pathlib.Path, stem: st
     sr, ch = info["sample_rate"] or 44100, info["channels"] or 1
     if len(lanes) != ch:
         raise ValueError(f"{src.name} has {ch} channel(s) but {len(lanes)} lane setting(s) were given")
-    x = decode(src, sr, ch)  # (n, ch) float32, original rate
-    if start_s is not None or end_s is not None:
-        a = int(max(0.0, start_s or 0.0) * sr)
-        b = int(end_s * sr) if end_s is not None else len(x)
-        if b - a < int(0.05 * sr):
-            raise ValueError("selection is too short")
-        x = x[a:b]
+    x = _section(decode(src, sr, ch), sr, start_s, end_s)  # (n, ch) float32, original rate
     y = (x.astype(np.float64) @ lane_gains(lanes)).astype(np.float32)  # (n, 2)
+    return _write(y, sr, lanes, names or [f"track{i + 1}" for i in range(ch)], out_dir, stem, start_s, end_s, fmt)
+
+
+def export_files(srcs: list[pathlib.Path], lanes: list[Lane], out_dir: pathlib.Path, stem: str,
+                 names: list[str] | None = None, start_s: float | None = None, end_s: float | None = None,
+                 fmt: str = "wav") -> dict:
+    """Mixes several files played together from 0 s (one lane per file; shorter files end in silence)
+    to stereo and writes the file. Mono files are mono lanes, others stereo (more channels: downmixed).
+    The output rate is the highest of the files. Returns the same dict as export()."""
+    if fmt not in FORMATS:
+        raise ValueError(f"format must be one of {', '.join(FORMATS)}")
+    if len(lanes) != len(srcs):
+        raise ValueError(f"{len(srcs)} file(s) but {len(lanes)} lane setting(s) were given")
+    infos = [probe(s) for s in srcs]
+    sr = max(i["sample_rate"] or 44100 for i in infos)
+    sigs = [decode(s, sr, 1 if (i["channels"] or 1) == 1 else 2) for s, i in zip(srcs, infos)]
+    n = max(len(x) for x in sigs)
+    sigs = [_section(np.pad(x, ((0, n - len(x)), (0, 0))), sr, start_s, end_s) for x in sigs]
+    y = mix_signals(sigs, lanes)
+    return _write(y, sr, lanes, names or [s.stem for s in srcs], out_dir, stem, start_s, end_s, fmt)
+
+
+def _write(y: np.ndarray, sr: int, lanes: list[Lane], names: list[str], out_dir: pathlib.Path, stem: str,
+           start_s: float | None, end_s: float | None, fmt: str) -> dict:
     peak = float(np.abs(y).max()) if len(y) else 0.0
     norm_db = 0.0
     if peak > 0.999:  # avoid clipping: scale the whole mix down
-        y *= 0.999 / peak
+        y = y * (0.999 / peak)
         norm_db = 20 * math.log10(0.999 / peak)
-    names = names or [f"track{i + 1}" for i in range(ch)]
     key = json.dumps([[l.volume, l.pan, l.mute, l.solo] for l in lanes] + [start_s, end_s], sort_keys=True)
     tag = hashlib.sha1(key.encode()).hexdigest()[:6]
-    span = "" if start_s is None and end_s is None else f"_{(start_s or 0):.1f}-{(end_s if end_s is not None else len(x) / sr + (start_s or 0)):.1f}s"
+    span = "" if start_s is None and end_s is None else f"_{(start_s or 0):.1f}-{(end_s if end_s is not None else len(y) / sr + (start_s or 0)):.1f}s"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{stem}_mixdown{span}-{tag}.{fmt}"
     if fmt == "wav":

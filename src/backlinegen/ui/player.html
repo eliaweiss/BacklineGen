@@ -215,9 +215,11 @@
   let request = () => Promise.reject(new Error("no host"));
   const inFrame = window.top !== window;
   const LANE_COLORS = ["#a875ff", "#23d6ff", "#4fd18b", "#ffb547", "#ff6b8b", "#7c9cff"];
-  // Mixer: per-lane gain + pan on the channels of the media element (Web Audio). preservesPitch still applies.
-  const M = { ctx: null, lanes: [], failed: false };
-  window.__backlinegen = { M, audio };  // for debugging / tests
+  // Mixer: per-lane gain + pan (Web Audio). preservesPitch still applies. Lanes are the channels of the one
+  // media element (split file), or - several files mixed (data.multi) - one media element per lane: `audio`
+  // is lane 0 and the master clock, the others (M.extras) follow it (play, pause, seek, speed, drift).
+  const M = { ctx: null, lanes: [], failed: false, extras: [], els: [audio] };
+  window.__backlinegen = { M, audio, S };  // for debugging / tests
   if (!inFrame) document.body.classList.add("page");
 
   // ── formatting ──────────────────────────────────────────────────────────
@@ -239,6 +241,8 @@
   function layout() {
     S.dpr = window.devicePixelRatio || 1;
     canvas.style.width = `${sc.clientWidth}px`;
+    const nl = S.data && S.data.peaks ? S.data.peaks.length : 1;  // many lanes: a taller waveform
+    canvas.style.height = nl > 3 ? `${Math.min(520, (inFrame ? 40 : 52) + nl * (inFrame ? 34 : 44))}px` : "";
     const w = canvas.clientWidth, h = canvas.clientHeight;
     canvas.width = Math.max(1, Math.round(w * S.dpr));
     canvas.height = Math.max(1, Math.round(h * S.dpr));
@@ -388,23 +392,27 @@
   }
   async function ensureHiRes() {
     if (HR.state || !audio.src || !S.data || !S.data.peaks) return;
-    const src = audio.src;
+    const src = audio.src, multi = M.extras.length > 0;
     HR.state = "loading";
     try {
-      const buf = await (await fetch(src)).arrayBuffer();
       const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      const ab = await new OAC(1, 1, 22050).decodeAudioData(buf);
+      const decodeSrc = async (u) => new OAC(1, 1, 22050).decodeAudioData(await (await fetch(u)).arrayBuffer());
+      // several files: one decoded buffer per lane (mono downmix each); else the channels of the one file
+      const abs = multi ? await Promise.all(M.els.map((el) => decodeSrc(el.src))) : [await decodeSrc(src)];
       if (audio.src !== src) return;
-      const hop = 64, n = Math.ceil(ab.length / hop), lanes = S.data.peaks.length;
-      const chans = Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c));
+      const ab = abs[0], hop = 64, lanes = S.data.peaks.length;
+      const n = Math.ceil(Math.max(...abs.map((b) => b.length)) / hop);
       const out = [];
       let top = 0;
       for (let l = 0; l < lanes; l++) {
-        const use = lanes > 1 ? [chans[Math.min(l, chans.length - 1)]] : chans;  // 1 lane = mono downmix
+        const b = multi ? abs[Math.min(l, abs.length - 1)] : ab;
+        const chans = Array.from({ length: b.numberOfChannels }, (_, c) => b.getChannelData(c));
+        const len = b.length;
+        const use = multi || lanes === 1 ? chans : [chans[Math.min(l, chans.length - 1)]];  // mono downmix / channel
         const env = new Float32Array(n), k = use.length;
         for (let i = 0; i < n; i++) {
           let m = 0;
-          for (let j = i * hop, e = Math.min(ab.length, j + hop); j < e; j++) {
+          for (let j = i * hop, e = Math.min(len, j + hop); j < e; j++) {
             let s = 0;
             for (let c = 0; c < k; c++) s += use[c][j];
             s = Math.abs(s / k);
@@ -453,6 +461,9 @@
     M.lanes = [];
     if (n < 2) return;
     const pans = data.lane_pan || [];
+    $("mixSplit").textContent = n === 2 ? "Pan: L / R" : "Pan: spread";
+    $("mixSplit").title = data.multi ? "Spread the tracks from left to right (hear each one apart)"
+      : "Recording left, backing right (check timing ear by ear)";
     for (let i = 0; i < n; i++) {
       M.lanes.push({ name: (data.lane_labels && data.lane_labels[i]) || `Track ${i + 1}`, vol: 1, pan: pans[i] ?? 0,
                      defPan: pans[i] ?? 0, mute: false, solo: false, gain: null, panner: null });
@@ -462,16 +473,24 @@
     M.lanes.forEach((L, i) => {
       const row = document.createElement("div");
       row.className = "lane";
+      const ld = data.lane_durations && data.lane_durations[i];
       row.innerHTML = `
         <span class="dot" style="background:${LANE_COLORS[i % LANE_COLORS.length]}"></span>
-        <span class="name" title="${L.name}">${L.name}</span>
-        <button class="ms mute" title="Mute ${L.name}">M</button>
-        <button class="ms solo" title="Solo ${L.name}">S</button>
-        <input type="range" class="vol" min="0" max="150" step="1" value="100" aria-label="${L.name} volume">
+        <span class="name"></span>
+        <button class="ms mute">M</button>
+        <button class="ms solo">S</button>
+        <input type="range" class="vol" min="0" max="150" step="1" value="100">
         <span class="val vv">100%</span>
         <span class="lr">L</span>
-        <input type="range" class="pan" min="-100" max="100" step="5" value="${Math.round(L.pan * 100)}" aria-label="${L.name} pan">
+        <input type="range" class="pan" min="-100" max="100" step="5" value="${Math.round(L.pan * 100)}">
         <span class="lr">R</span>`;
+      // names may be file names: set as text / attributes, never as HTML
+      const nm = row.querySelector(".name");
+      nm.textContent = L.name; nm.title = ld ? `${L.name} (${fmt(ld)})` : L.name;
+      row.querySelector(".mute").title = `Mute ${L.name}`;
+      row.querySelector(".solo").title = `Solo ${L.name}`;
+      row.querySelector(".vol").setAttribute("aria-label", `${L.name} volume`);
+      row.querySelector(".pan").setAttribute("aria-label", `${L.name} pan`);
       row.querySelector(".mute").onclick = () => { L.mute = !L.mute; applyMix(); };
       row.querySelector(".solo").onclick = () => { L.solo = !L.solo; applyMix(); };
       row.querySelector(".vol").oninput = (e) => { L.vol = +e.target.value / 100; applyMix(); };
@@ -491,13 +510,16 @@
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       const ctx = new AC();
-      const src = ctx.createMediaElementSource(audio);
-      const split = ctx.createChannelSplitter(M.lanes.length);
-      src.connect(split);
+      let split = null;
+      if (!M.extras.length) {  // one file: a lane per channel
+        split = ctx.createChannelSplitter(M.lanes.length);
+        ctx.createMediaElementSource(audio).connect(split);
+      }
       M.lanes.forEach((L, i) => {
         L.gain = ctx.createGain();
         L.panner = ctx.createStereoPanner();
-        split.connect(L.gain, i);
+        if (split) split.connect(L.gain, i);
+        else ctx.createMediaElementSource(M.els[i]).connect(L.gain);  // several files: a lane per file
         L.gain.connect(L.panner);
         L.panner.connect(ctx.destination);
       });
@@ -516,6 +538,8 @@
         const t = M.ctx.currentTime;
         L.gain.gain.setTargetAtTime(on ? L.vol : 0, t, 0.015);
         L.panner.pan.setTargetAtTime(L.pan, t, 0.015);
+      } else if (M.extras.length && M.els[i]) {  // no Web Audio (yet / at all): at least volume and mute
+        M.els[i].volume = Math.min(1, L.vol); M.els[i].muted = !on;
       }
       if (L.row) {
         L.row.querySelector(".mute").classList.toggle("on", L.mute);
@@ -531,7 +555,11 @@
     S.base = null; draw();
   }
   $("mixCenter").onclick = () => { M.lanes.forEach((L) => { L.pan = 0; }); applyMix(); };
-  $("mixSplit").onclick = () => { M.lanes.forEach((L, i) => { L.pan = M.lanes.length === 2 ? (i ? 1 : -1) : L.defPan; }); applyMix(); };
+  $("mixSplit").onclick = () => {  // 2 lanes: hard left / right; more: spread evenly from left to right
+    const n = M.lanes.length;
+    M.lanes.forEach((L, i) => { L.pan = n === 2 ? (i ? 1 : -1) : S.data && S.data.multi ? -1 + 2 * i / (n - 1) : L.defPan; });
+    applyMix();
+  };
   $("mixReset").onclick = () => { M.lanes.forEach((L) => { L.vol = 1; L.mute = false; L.solo = false; L.pan = L.defPan; }); applyMix(); };
   function mixFragment() {  // "vol_pan_mute_solo" per lane, lanes separated by "."
     return M.lanes.map((L) => [Math.round(L.vol * 100), Math.round(L.pan * 100), L.mute ? 1 : 0, L.solo ? 1 : 0].join("_")).join(".");
@@ -547,9 +575,90 @@
     applyMix();
   }
 
+  // ── several files: one media element per lane, kept sample-aligned ────────────
+  // Elements fed into one AudioContext stay aligned once they start together from rest; separate seeks
+  // that finish in different audio blocks would leave them a few ms apart. So every (re)start - Play, a
+  // seek while playing, a loop jump, a stall - goes through startTogether(): pause all, seek all to the
+  // same time, wait until every element can play, then play() them all in one task. Speed is set on all
+  // elements at once (setSpeed). The start can still land a render block (128 samples, ~3 ms) apart: at
+  // 100 % speed, where currentTime is exact, a follower is then nudged 1-5 % faster / slower (inaudible,
+  // pitch is kept) until it is within 0.4 ms. A follower that drifts far (it stalled) triggers a restart.
+  const SYNC = { gen: 0, holding: false, stalled: false, nextCheck: 0, lastRestart: 0, maxDrift: 0, restarts: 0 };
+  window.__backlinegen.SYNC = SYNC;
+  const ready = (e) => new Promise((res) => {
+    if (!e.seeking && e.readyState >= 3) return res();
+    const done = () => { if (!e.seeking && e.readyState >= 3) { off(); res(); } };
+    const off = () => { e.removeEventListener("seeked", done); e.removeEventListener("canplay", done); clearTimeout(tm); };
+    const tm = setTimeout(() => { off(); res(); }, 3000);  // never hang the transport on one element
+    e.addEventListener("seeked", done); e.addEventListener("canplay", done);
+  });
+  async function startTogether(t) {
+    const gen = ++SYNC.gen;
+    SYNC.holding = true; SYNC.restarts++;
+    try {
+      t = t ?? audio.currentTime;
+      M.els.forEach((e) => { if (!e.paused) e.pause(); });
+      M.els.forEach((e) => { e.currentTime = t; });  // all, even one already there: same fresh decoder state
+      await Promise.all(M.els.map(ready));
+      if (gen !== SYNC.gen) return;  // a newer start or a pause came in meanwhile
+      const r = audio.playbackRate;
+      M.els.forEach((e) => { e.playbackRate = r; e.nudge = 0; });
+      const ps = M.els.map((e) => e.play());
+      SYNC.holding = false;
+      ps.slice(1).forEach((p) => p.catch(() => {}));
+      await ps[0];
+    } finally {
+      if (gen === SYNC.gen) SYNC.holding = false;
+    }
+  }
+  function pauseAll() {
+    SYNC.gen++; SYNC.holding = false;
+    M.els.forEach((e) => { if (!e.paused) e.pause(); });
+    if (typeof setPlayingUI === "function") setPlayingUI();
+  }
+  audio.addEventListener("seeking", () => {  // a seek while playing (seek(), loop jump): restart all there
+    if (!M.extras.length || SYNC.holding) return;
+    if (audio.paused) M.extras.forEach((e) => { e.currentTime = audio.currentTime; });
+    else startTogether(audio.currentTime);
+  });
+  audio.addEventListener("waiting", () => {  // the master stalled: hold the others until it can go on
+    if (!M.extras.length || SYNC.holding) return;
+    SYNC.stalled = true; M.extras.forEach((e) => e.pause());
+  });
+  audio.addEventListener("playing", () => {
+    if (!M.extras.length || SYNC.holding || !SYNC.stalled) return;
+    SYNC.stalled = false; startTogether();
+  });
+  audio.addEventListener("ratechange", () => M.extras.forEach((e) => {  // safety net (setSpeed sets all at once)
+    if (e.playbackRate !== audio.playbackRate) { e.defaultPlaybackRate = audio.defaultPlaybackRate; e.playbackRate = audio.playbackRate; }
+  }));
+  function syncExtras() {  // called every frame while playing: catch a follower that stalled or stopped
+    if (!M.extras.length || SYNC.holding || audio.paused || audio.seeking) return;
+    const now = performance.now();
+    if (now < SYNC.nextCheck) return;
+    const t = audio.currentTime, r = audio.playbackRate, exact = Math.abs(r - 1) < 1e-6;
+    let bad = false, nudging = false;
+    for (const e of M.extras) {
+      if (e.seeking) continue;
+      const d = e.currentTime - t;  // > 0: the follower is ahead
+      SYNC.maxDrift = Math.max(SYNC.maxDrift, Math.abs(d));
+      if (e.paused || Math.abs(d) > 0.06) { bad = true; continue; }
+      if (!exact) continue;  // with time-stretching currentTime is not sample-exact: leave it be
+      if (e.nudge && (Math.abs(d) < 0.0004 || Math.sign(d) !== Math.sign(e.nudge))) { e.nudge = 0; e.playbackRate = r; }
+      else if (e.nudge || Math.abs(d) > 0.0015) {  // 1 % per ~7 ms off, 1-5 %, in whole steps
+        const k = Math.sign(d) * Math.min(5, Math.max(1, Math.round(Math.abs(d) * 150)));
+        if (k !== e.nudge) { e.nudge = k; e.playbackRate = r * (1 - 0.01 * k); }
+      }
+      if (e.nudge) nudging = true;
+    }
+    SYNC.nextCheck = nudging ? 0 : now + 250;  // while nudging: check every frame
+    if (bad && now - SYNC.lastRestart > 1500) { SYNC.lastRestart = now; startTogether(); }
+  }
+
   // ── transport ───────────────────────────────────────────────────────────
   function tick() {
     if (S.sel && S.loop && !audio.paused && audio.currentTime >= S.sel.end - 0.01) audio.currentTime = S.sel.start;
+    syncExtras();
     showTime();
     if (!S.drag && performance.now() - S.userScrollAt > 2500) reveal(false);
     draw();
@@ -561,12 +670,14 @@
   }
   function togglePlay() {
     if (!audio.src) return;
-    if (audio.paused) {
+    if (audio.paused && !SYNC.holding) {  // holding = several files mid-restart: that counts as playing
       if (S.sel && (audio.currentTime < S.sel.start || audio.currentTime >= S.sel.end - 0.02)) audio.currentTime = S.sel.start;
       ensureGraph();
       if (M.ctx && M.ctx.state === "suspended") M.ctx.resume();
-      audio.play().catch((e) => status(`Playback blocked: ${e.message}`));
-    } else audio.pause();
+      const p = M.extras.length ? startTogether() : audio.play();
+      p.catch((e) => status(`Playback blocked: ${e.message}`));
+    } else if (M.extras.length) pauseAll();
+    else audio.pause();
   }
   function seek(t) {
     audio.currentTime = Math.max(0, Math.min(dur() || 0, t));
@@ -577,8 +688,11 @@
   function setSpeed(pct) {
     pct = Math.max(25, Math.min(200, Math.round(pct / 5) * 5));
     S.speed = pct;
-    audio.defaultPlaybackRate = pct / 100;  // survives loading a new source
-    audio.playbackRate = pct / 100;
+    M.els.forEach((e) => {  // all lanes' elements in the same task, so they stay aligned
+      e.nudge = 0;
+      e.defaultPlaybackRate = pct / 100;  // survives loading a new source
+      e.playbackRate = pct / 100;
+    });
     $("speed").value = pct; $("speedVal").textContent = `${pct}%`;
     $("chip").hidden = pct === 100; $("chip").textContent = `${pct}% speed`;
   }
@@ -623,7 +737,7 @@
     const d = S.data || {};
     const frag = stateFragment();
     let url = d.tab_url ? d.tab_url + frag : null;
-    audio.pause();
+    pauseAll();
     const tried = [];
     // The tab_url in the tool result points at the web server of the process that drew this card. After the
     // host restarts the MCP server that port is gone, so ask the running server for the player's current URL.
@@ -723,8 +837,8 @@
   $("tab").onclick = openInTab;
 
   audio.addEventListener("play", () => { setPlayingUI(); if (!S.raf) S.raf = requestAnimationFrame(tick); });
-  audio.addEventListener("pause", () => { setPlayingUI(); draw(); });
-  audio.addEventListener("ended", () => { setPlayingUI(); draw(); });
+  audio.addEventListener("pause", () => { if (!SYNC.holding) setPlayingUI(); draw(); });  // not for a restart
+  audio.addEventListener("ended", () => { setPlayingUI(); draw(); pauseAll(); });
   audio.addEventListener("loadedmetadata", () => {
     audio.playbackRate = S.speed / 100;  // loading a source resets the rate
     $("dur").textContent = fmt(dur()); $("play").disabled = false; S.base = null; draw();
@@ -915,8 +1029,25 @@
   }
 
   // ── data ────────────────────────────────────────────────────────────────
-  function load(data, src) {
+  // data: URIs are turned into blob: URLs for the mixer (Web Audio on a media element).
+  const playableUrl = (src) => !src.startsWith("data:") ? Promise.resolve(src)
+    : fetch(src).then((r) => r.blob()).then((b) => URL.createObjectURL(b)).catch(() => src);
+  function load(data, src, srcs) {
     S.data = data;
+    pauseAll();
+    M.extras.forEach((e) => { e.removeAttribute("src"); });
+    M.extras = []; M.els = [audio];
+    const multi = !!(data.multi && srcs && srcs.length > 1 && data.peaks && data.peaks.length === srcs.length);
+    if (data.multi && !multi) src = null;  // not every lane's audio arrived: say so, don't play one file as lanes
+    if (multi) {
+      src = srcs[0];
+      M.extras = srcs.slice(1).map(() => {
+        const e = new Audio();
+        e.preload = "auto"; e.preservesPitch = e.mozPreservesPitch = e.webkitPreservesPitch = true;
+        return e;
+      });
+      M.els = [audio, ...M.extras];
+    }
     $("title").textContent = data.title || "Audio";
     if (!inFrame) document.title = `${data.title || "Audio"} · BacklineGen player`;
     $("sub").textContent = data.subtitle || "";
@@ -931,8 +1062,17 @@
     $("tab").hidden = !(inFrame && (data.tab_url || data.audio_token));
     setupMixer(data);
     if (!inFrame && location.hash) applyFragment(location.hash);
+    if (multi) {
+      // followers get their audio first, so the master's loadedmetadata (which enables Play) comes last
+      Promise.all(srcs.slice(1).map(playableUrl)).then((us) => {
+        us.forEach((u, i) => { M.extras[i].src = u; });
+        return playableUrl(srcs[0]);
+      }).then((u) => { audio.src = u; });
+      applyMix();
+    }
     if (src) {
-      if (src.startsWith("data:") && M.lanes.length > 1) {
+      if (multi) { /* loading above */ }
+      else if (src.startsWith("data:") && M.lanes.length > 1) {
         fetch(src).then((r) => r.blob()).then((b) => { audio.src = URL.createObjectURL(b); })
           .catch(() => { audio.src = src; });
       } else audio.src = src;
@@ -944,7 +1084,7 @@
 
   // Standalone file: data is embedded.
   const embedded = JSON.parse($("bg-data").textContent.replace("/*__BACKLINEGEN_DATA__*/", "") || "null");
-  if (embedded) { load(embedded, embedded.src); return; }
+  if (embedded) { load(embedded, embedded.src, embedded.srcs); return; }
 
   // MCP App: JSON-RPC over postMessage with the host (ext-apps spec).
   let nextId = 1;
@@ -958,14 +1098,26 @@
     const data = res && res.structuredContent;
     if (!data) { status((res && res.content && res.content[0] && res.content[0].text) || "No player data."); return; }
     let src = res._meta && res._meta["backlinegen/audio"];
-    if (!src && data.audio_token && hostCaps.serverTools) {
+    const n = data.multi && data.peaks ? data.peaks.length : 1;
+    let srcs = (res._meta && res._meta["backlinegen/audios"]) || [];
+    if (n > 1 && srcs.length !== n && data.audio_token && hostCaps.serverTools) {  // several files: one per lane
+      try {
+        status(`Loading audio (${n} tracks)…`);
+        srcs = await Promise.all(Array.from({ length: n }, async (_, lane) => {
+          const r = await request("tools/call", { name: "player_audio", arguments: { token: data.audio_token, lane } });
+          if (r && r.isError) throw new Error((r.content && r.content[0] && r.content[0].text) || "no audio");
+          return r && r._meta && r._meta["backlinegen/audio"];
+        }));
+        src = srcs[0];
+      } catch (e) { status(`Could not fetch audio: ${e.message || e}`); srcs = []; }
+    } else if (!src && data.audio_token && hostCaps.serverTools) {
       try {
         status("Loading audio…");
         const r = await request("tools/call", { name: "player_audio", arguments: { token: data.audio_token } });
         src = r && r._meta && r._meta["backlinegen/audio"];
       } catch (e) { status(`Could not fetch audio: ${e.message || e}`); }
     }
-    load(data, src);
+    load(data, src, srcs);
   }
   window.addEventListener("message", (ev) => {
     const m = ev.data;
@@ -977,7 +1129,7 @@
     }
     if (m.method === "ui/notifications/tool-result") onToolResult(m.params);
     else if (m.method === "ui/notifications/tool-cancelled") status(`Cancelled: ${(m.params && m.params.reason) || ""}`);
-    else if (m.method === "ui/resource-teardown") { audio.pause(); if (m.id != null) send({ id: m.id, result: {} }); }
+    else if (m.method === "ui/resource-teardown") { pauseAll(); if (m.id != null) send({ id: m.id, result: {} }); }
     else if (m.method === "ping" && m.id != null) send({ id: m.id, result: {} });
   });
   status("Waiting for the host…");

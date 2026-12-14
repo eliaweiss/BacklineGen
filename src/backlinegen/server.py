@@ -31,7 +31,7 @@ render -> ask the user to listen to the *_split.wav (you cannot hear it). See th
 the full review guide."""
 
 _projects: dict[str, Project] = {}
-_player_files: dict[str, "pathlib.Path"] = {}  # audio_token -> compressed audio, for player_audio
+_player_files: dict[str, list["pathlib.Path"]] = {}  # audio_token -> compressed audio per lane, for player_audio
 _player_src: dict[str, dict] = {}  # audio_token -> original file + where exports go (for player_export_mix)
 # Both are also kept on disk by webserve (players from before a server restart): see _player().
 apps = Apps()
@@ -123,22 +123,30 @@ def _fmt(t: float) -> str:
     "speed 25-200 % without pitch change, bar lines with chords. Plays a file (audio=...) or a project's "
     "rendered audio (project_dir=..., which = mix | split | backing | source | bass | keys | drums; renders "
     "first if needed). split shows two lanes, the recording and the backing, with a mixer behind a Mixer button "
-    "(volume, mute, solo, pan per lane). start_s/end_s preselect a "
+    "(volume, mute, solo, pan per lane, Export mix). To mix several files, give audio a list of any number of "
+    "files: they play together from 0 s, one lane each with the same mixer (e.g. stems, a recording and its "
+    "backing, takes); labels names the lanes (default: the file names); with project_dir as well, the "
+    "project's bar lines and chords are drawn over them. start_s/end_s preselect a "
     "section, speed sets the initial speed (0.25-2.0). Hosts without MCP App cards get a standalone HTML "
     "player file instead (open_in_browser=true opens it)."))
 @_wrap
-def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None = None, which: str = "mix",
-                 start_s: float | None = None, end_s: float | None = None, speed: float = 1.0,
-                 show_bars: bool = True, open_in_browser: bool = False) -> CallToolResult:
+def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir: str | None = None,
+                 which: str = "mix", start_s: float | None = None, end_s: float | None = None, speed: float = 1.0,
+                 show_bars: bool = True, open_in_browser: bool = False,
+                 labels: list[str] | None = None) -> CallToolResult:
     import pathlib
-    import subprocess as sp
-    import uuid
 
     from . import player
     from .render import cache_dir
 
+    if isinstance(audio, (list, tuple)):
+        audio = [a for a in audio if a]
+        if len(audio) > 1:
+            return _multi_player(ctx, audio, project_dir, start_s, end_s, speed, show_bars, open_in_browser, labels)
+        audio = audio[0] if audio else None
     if bool(audio) == bool(project_dir):
-        raise ValueError("give either audio or project_dir")
+        raise ValueError("give either audio or project_dir (or audio as a list of files to mix, with project_dir "
+                         "for its bar lines)")
     markers, lane_labels, subtitle = [], None, ""
     if project_dir:
         p = _open(project_dir)
@@ -166,19 +174,34 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
     sel = (float(start_s or 0.0), float(end_s)) if end_s is not None else None
     data, uri, mp3 = player.build(path, cache, title, subtitle, markers, sel, speed, lane_labels,
                                   split_lanes=(which == "split"))
+    src = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"), "names": data.get("lane_labels") or []}
+    html_name = f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html"
+    return _show_player(ctx, data, [uri], [mp3], src, html_dir, html_name, title, sel, open_in_browser)
+
+
+INLINE_AUDIO_MAX = 12 << 20  # base64 bytes of audio sent inline with the card; beyond, the card fetches per lane
+
+
+def _show_player(ctx: Context, data: dict, uris: list[str], files: list["pathlib.Path"], src: dict,
+                 html_dir: "pathlib.Path", html_name: str, title: str, sel, open_in_browser: bool,
+                 extra_text: str = "") -> CallToolResult:
+    import subprocess as sp
+    import uuid
+
+    from . import player
+
     token = uuid.uuid4().hex
-    _player_files[token] = mp3
-    _player_src[token] = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"),
-                          "names": data.get("lane_labels") or []}
+    _player_files[token] = list(files)
+    _player_src[token] = src
     data["audio_token"] = token
     try:  # local page for "Open in tab" (the card asks the server for its current URL, then the host opens it)
         from . import webserve
 
-        data["tab_url"] = webserve.register(token, data, mp3, _player_src[token])
+        data["tab_url"] = webserve.register(token, data, files, _player_src[token])
     except OSError as e:
         _log(f"player tab page not available: {e}")
     html_dir.mkdir(parents=True, exist_ok=True)
-    html = player.write_standalone(data, uri, html_dir / f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html")
+    html = player.write_standalone(data, uris if len(uris) > 1 else uris[0], html_dir / html_name)
     shown = client_supports_apps(ctx)
     opened = False
     if open_in_browser:
@@ -191,20 +214,56 @@ def audio_player(ctx: Context, audio: str | None = None, project_dir: str | None
     text = (f"{'Player card shown' if shown else 'This client cannot show the player card'} for {title} "
             f"({_fmt(data['duration'])}"
             + (f", selection {_fmt(sel[0])}-{_fmt(sel[1])}" if sel else "")
-            + (f", speed {data['speed']:.0%}" if data["speed"] != 1 else "") + "). "
+            + (f", speed {data['speed']:.0%}" if data["speed"] != 1 else "") + "). " + extra_text +
             f"Standalone player (open in a browser): {html}" + (" - opened in the browser." if opened else ".")
             + (f" Browser tab (while this server runs): {data['tab_url']}" if data.get("tab_url") else ""))
-    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data,
-                          meta={"backlinegen/audio": uri})
+    if len(uris) == 1:
+        meta = {"backlinegen/audio": uris[0]}
+    elif sum(len(u) for u in uris) <= INLINE_AUDIO_MAX:
+        meta = {"backlinegen/audio": uris[0], "backlinegen/audios": uris}
+    else:
+        meta = {}  # too big for one message: the card asks player_audio for each lane
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data, meta=meta)
+
+
+def _multi_player(ctx: Context, audio: list[str], project_dir: str | None, start_s, end_s, speed, show_bars: bool,
+                  open_in_browser: bool, labels: list[str] | None) -> CallToolResult:
+    from . import player
+    from .render import cache_dir
+
+    paths = [_audio_path(a) for a in audio]
+    if labels and len(labels) > len(paths):
+        raise ValueError(f"{len(labels)} labels for {len(paths)} files")
+    markers, subtitle = [], f"{len(paths)} tracks"
+    if project_dir:
+        p = _open(project_dir)
+        lay = p.layout()
+        if show_bars:
+            markers = player.bar_markers(p.chart(), sum(lay.grouping))
+        subtitle += f" · bars of {p.name} · meter {lay.meter} · {len(lay.bars)} bars"
+    names = list(labels or [])[:len(paths)]
+    names += player.lane_names(paths)[len(names):]
+    title = " + ".join(names) if len(" + ".join(names)) <= 60 else f"{names[0]} + {len(names) - 1} more"
+    sel = (float(start_s or 0.0), float(end_s)) if end_s is not None else None
+    cache = cache_dir() / "player"
+    data, uris, files = player.build_multi(paths, cache, title, subtitle, sel, speed, names, markers)
+    out_dir = paths[0].parent
+    stem = f"{paths[0].stem.replace(' ', '_')[:40]}+{len(paths) - 1}"
+    src = {"paths": paths, "dir": out_dir, "stem": stem, "names": data["lane_labels"]}
+    lens = ", ".join(f"{n} {_fmt(d)}" for n, d in zip(data["lane_labels"], data["lane_durations"]))
+    extra = (f"Lanes (one per file, from 0 s; shorter ones end in silence): {lens}. The Mixer button has volume, "
+             f"mute, solo, pan per lane and Export mix (also export_mix(audio=[same files], lanes=...)). ")
+    return _show_player(ctx, data, uris, files, src, cache, f"{stem}_mix_player.html", title, sel, open_in_browser, extra)
 
 
 @apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_audio",
            description="Audio data for a player card (called by the card itself; not for the model).")
 @_wrap
-def player_audio(token: str) -> CallToolResult:
+def player_audio(token: str, lane: int = 0) -> CallToolResult:
     import base64
 
-    path = _player(token)[0]
+    files = _player(token)[0] or []
+    path = files[lane] if 0 <= lane < len(files) else None
     if path is None or not path.exists():
         raise ValueError("unknown or expired audio token")
     uri = "data:audio/mpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
@@ -212,8 +271,8 @@ def player_audio(token: str) -> CallToolResult:
                           structured_content={"ok": True}, meta={"backlinegen/audio": uri})
 
 
-def _player(token: str) -> tuple["pathlib.Path | None", "dict | None"]:
-    """(compressed audio, export source) of a card, also one drawn before this server process started."""
+def _player(token: str) -> tuple["list[pathlib.Path] | None", "dict | None"]:
+    """(compressed audio per lane, export source) of a card, also one drawn before this server process started."""
     if token in _player_files:
         return _player_files[token], _player_src.get(token)
     from . import webserve
@@ -263,12 +322,15 @@ def player_open_tab(token: str, fragment: str = "") -> CallToolResult:
                           structured_content={"url": target})
 
 
-def _export(src: "pathlib.Path", out_dir: "pathlib.Path", stem: str, names: list[str], lanes: list, start_s, end_s,
+def _export(src: "pathlib.Path | list[pathlib.Path]", out_dir: "pathlib.Path", stem: str, names: list[str], lanes: list, start_s, end_s,
             fmt: str) -> CallToolResult:
     from . import mixexport
 
     parsed = [mixexport.Lane.parse(l) for l in lanes]
-    res = mixexport.export(src, parsed, out_dir, stem, names or None, start_s, end_s, fmt)
+    if isinstance(src, list):  # several files played together, one lane each
+        res = mixexport.export_files(src, parsed, out_dir, stem, names or None, start_s, end_s, fmt)
+    else:
+        res = mixexport.export(src, parsed, out_dir, stem, names or None, start_s, end_s, fmt)
     try:
         from . import webserve
 
@@ -305,7 +367,7 @@ def player_export_mix(token: str, lanes: list[dict], start_s: float | None = Non
     src = _player(token)[1]
     if not src:
         raise ValueError("unknown or expired player (show the player again)")
-    return _export(src["path"], src["dir"], src["stem"], src["names"], lanes, start_s, end_s, format)
+    return _export(src.get("paths") or src["path"], src["dir"], src["stem"], src["names"], lanes, start_s, end_s, format)
 
 
 def _player_resource_html() -> str:
@@ -811,23 +873,35 @@ def pitch_classes(project_dir: str, first_bar: int = 1, last_bar: int = 8) -> st
 
 
 @tool
-def export_mix(project_dir: str | None = None, audio: str | None = None, which: str = "split",
+def export_mix(project_dir: str | None = None, audio: str | list[str] | None = None, which: str = "split",
                lanes: dict[str, dict] | list[dict] | None = None, start_s: float | None = None,
-               end_s: float | None = None, format: str = "wav") -> CallToolResult:
-    """Export a mixdown of a multi-track file as a stereo audio file, rendered from the original quality
-    (same mixer as the player card: volume, mute, solo, equal-power pan per track).
+               end_s: float | None = None, format: str = "wav", labels: list[str] | None = None) -> CallToolResult:
+    """Export a mixdown of a multi-track file, or of several files played together, as a stereo audio file,
+    rendered from the original quality (same mixer as the player card: volume, mute, solo, pan per track).
 
     project_dir + which='split' (default): tracks 'recording' and 'backing'. Or audio=<file>: one track per
-    channel ('track1', 'track2', ...). lanes: settings per track, by name, e.g.
+    channel ('track1', 'track2', ...). Or audio=[file, file, ...]: any number of files mixed from 0 s, one
+    track each, named by labels or else by file name without extension (as in audio_player with the same
+    list). lanes: settings per track, by name, e.g.
     {"recording": {"volume": 1.0, "pan": 0}, "backing": {"volume": 0.7, "pan": 0, "mute": false, "solo": false}}
     (volume 0-1.5, pan -1 left .. 1 right). Missing tracks: volume 1, centred. start_s/end_s: export only a
     section. format: wav (24-bit) | flac | mp3 (320k). The file is written next to the project / audio.
     """
     from .preprocess import probe
 
+    if isinstance(audio, (list, tuple)):
+        audio = [a for a in audio if a]
+        audio = audio[0] if len(audio) == 1 else (audio or None)
     if bool(project_dir) == bool(audio):
         raise ValueError("give either project_dir or audio")
-    if project_dir:
+    if isinstance(audio, list):
+        from .player import lane_names
+
+        src = [_audio_path(a) for a in audio]
+        names = list(labels or [])[:len(src)]
+        names += lane_names(src)[len(names):]
+        out_dir, stem = src[0].parent, f"{src[0].stem.replace(' ', '_')[:40]}+{len(src) - 1}"
+    elif project_dir:
         p = _open(project_dir)
         files = {"split": f"{p.name}_split.wav"}
         if which not in files:

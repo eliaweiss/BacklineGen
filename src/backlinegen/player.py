@@ -1,6 +1,7 @@
 """Audio player card: data for the MCP App view (ui/player.html) and a standalone HTML file.
 
-The card shows the waveform (two lanes for the split file: recording / backing), bar lines
+The card shows the waveform (two lanes for the split file: recording / backing; one lane per file
+when several files are played together, each with its own audio element), bar lines
 with chords from the chart, a playhead, a draggable loop selection, play/pause, +-5 s, and
 speed 25-200 % without pitch change. The audio is embedded as a compressed data: URI, so the
 card works inside a sandboxed iframe without network access.
@@ -26,18 +27,21 @@ def player_html() -> str:
     return resources.files("backlinegen").joinpath("ui/player.html").read_text(encoding="utf-8")
 
 
-def encode_audio(path: pathlib.Path, cache: pathlib.Path) -> tuple[pathlib.Path, int]:
-    """Compressed copy for the browser (MP3; 96 kb/s stereo, 64 kb/s mono). Returns (file, channels)."""
+def encode_audio(path: pathlib.Path, cache: pathlib.Path, pad_to: float | None = None) -> tuple[pathlib.Path, int]:
+    """Compressed copy for the browser (MP3; 96 kb/s stereo, 64 kb/s mono). Returns (file, channels).
+    pad_to: end with silence up to this length (s), so the lanes of a multi-file player all end together."""
     require("ffmpeg", "Install it, e.g. `brew install ffmpeg` or `apt install ffmpeg`.")
     from .preprocess import probe
 
     ch = min(2, max(1, probe(path)["channels"] or 1))
     st = path.stat()
-    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ch}".encode()).hexdigest()[:12]
+    pad = f"|pad{pad_to:.3f}" if pad_to else ""
+    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ch}{pad}".encode()).hexdigest()[:12]
     cache.mkdir(parents=True, exist_ok=True)
     out = cache / f"{path.stem[:40]}-{key}.mp3"
     if not out.exists():
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", str(ch), "-ar", "44100",
+        af = ["-af", f"apad=whole_dur={pad_to:.3f}"] if pad_to else []
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", str(ch), "-ar", "44100", *af,
                         "-c:a", "libmp3lame", "-b:a", "96k" if ch == 2 else "64k", str(out)], check=True)
     return out, ch
 
@@ -52,6 +56,51 @@ def peaks(path: pathlib.Path, lanes: int) -> tuple[list[list[float]], float]:
     env = np.abs(usable).reshape(PEAK_BINS, -1, lanes).max(axis=1)  # (bins, lanes)
     top = float(env.max()) or 1.0
     return [[round(float(v), 3) for v in env[:, c] / top] for c in range(lanes)], dur
+
+
+def lane_names(paths: list[pathlib.Path]) -> list[str]:
+    """Track names for files played together: the file names without extension, made unique."""
+    out: list[str] = []
+    for p in paths:
+        name, k = p.stem, 2
+        while name in out:
+            name, k = f"{p.stem} ({k})", k + 1
+        out.append(name)
+    return out
+
+
+def build_multi(paths: list[pathlib.Path], cache: pathlib.Path, title: str, subtitle: str = "",
+                selection: tuple[float, float] | None = None, speed: float = 1.0,
+                lane_labels: list[str] | None = None, markers: list[dict] | None = None
+                ) -> tuple[dict, list[str], list[pathlib.Path]]:
+    """Several files played together from 0 s, one lane (and one audio element) each, with a mixer.
+    Every lane's compressed audio is padded to the longest file. Returns (data, data: URIs, files)."""
+    sr = 8000
+    sigs = [decode(p, sr, 1)[:, 0] for p in paths]
+    durs = [len(x) / sr for x in sigs]
+    dur = max(durs)
+    n = max(1, int(round(dur * sr)))
+    env = []
+    for x in sigs:
+        x = np.pad(x[:n], (0, n - min(len(x), n)))
+        if n < PEAK_BINS:
+            x = np.pad(x, (0, PEAK_BINS - n))
+        k = len(x) // PEAK_BINS
+        env.append(np.abs(x[: k * PEAK_BINS]).reshape(PEAK_BINS, k).max(axis=1))
+    top = float(max(e.max() for e in env)) or 1.0  # one scale for all lanes: quiet tracks look quiet
+    names = list(lane_labels or [])[:len(paths)]
+    names += lane_names(paths)[len(names):]
+    files = [encode_audio(p, cache, pad_to=dur)[0] for p in paths]
+    data = {
+        "title": title, "subtitle": subtitle, "duration": round(dur, 3),
+        "peaks": [[round(float(v), 3) for v in e / top] for e in env],
+        "lane_labels": names, "lane_pan": [0.0] * len(paths), "lane_durations": [round(d, 3) for d in durs],
+        "multi": True,  # one audio element per lane (lanes are separate files, not channels of one)
+        "markers": markers or [], "speed": max(0.25, min(2.0, float(speed or 1.0))),
+        "selection": [round(float(selection[0]), 3), round(float(selection[1]), 3)] if selection else None,
+    }
+    uris = ["data:audio/mpeg;base64," + base64.b64encode(f.read_bytes()).decode("ascii") for f in files]
+    return data, uris, files
 
 
 def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "",
@@ -74,9 +123,11 @@ def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "
     return data, uri, mp3
 
 
-def write_standalone(data: dict, uri: str, out: pathlib.Path) -> pathlib.Path:
-    """Self-contained HTML player (audio embedded) for hosts that cannot show MCP App cards."""
-    payload = json.dumps({**data, "src": uri}).replace("</", "<\\/")
+def write_standalone(data: dict, uri: str | list[str], out: pathlib.Path) -> pathlib.Path:
+    """Self-contained HTML player (audio embedded) for hosts that cannot show MCP App cards.
+    uri: the audio data: URI, or one per lane for a multi-file player."""
+    extra = {"src": uri[0], "srcs": list(uri)} if isinstance(uri, list) else {"src": uri}
+    payload = json.dumps({**data, **extra}).replace("</", "<\\/")
     html = player_html()
     if DATA_PLACEHOLDER not in html:
         raise RuntimeError("player.html has no data placeholder")

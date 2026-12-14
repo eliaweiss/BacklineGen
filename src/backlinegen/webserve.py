@@ -6,6 +6,7 @@ registered players, under unguessable tokens:
 
   GET /p/<token>        the player page (ui/player.html with its data; audio streamed, not embedded)
   GET /a/<token>.mp3    the compressed audio, with HTTP Range support (needed for seeking)
+  GET /a/<token>/<i>.mp3  lane i's audio of a player mixing several files (one audio element per lane)
   GET /f/<id>/<name>    an exported file (mixdown), inline, with Range support
   POST /x/<token>       export the mix from a tab page (JSON body: lanes, start_s, end_s, format);
                         same-origin only
@@ -28,7 +29,7 @@ from .player import DATA_PLACEHOLDER, player_html
 
 DEFAULT_PORT = 47613
 KEEP_DAYS = 30
-_players: dict[str, tuple[dict, pathlib.Path, dict]] = {}  # token -> (page data, mp3, export source)
+_players: dict[str, tuple[dict, list[pathlib.Path], dict]] = {}  # token -> (page data, mp3 per lane, export source)
 _files: dict[str, pathlib.Path] = {}
 _export_handler = None  # set by the MCP server: fn(token, lanes, start_s, end_s, fmt) -> dict
 _TYPES = {".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".mid": "audio/midi"}
@@ -48,9 +49,10 @@ class _Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/p/([0-9a-f]{32})$", path)
         if m and lookup(m.group(1)):
             return self._page(m.group(1))
-        m = re.match(r"^/a/([0-9a-f]{32})\.mp3$", path)
+        m = re.match(r"^/a/([0-9a-f]{32})(?:/(\d{1,3}))?\.mp3$", path)
         if m and lookup(m.group(1)):
-            return self._audio(lookup(m.group(1))[1])
+            files, i = lookup(m.group(1))[1], int(m.group(2) or 0)
+            return self._audio(files[i]) if i < len(files) else self.send_error(404)
         m = re.match(r"^/f/([0-9a-f]{32})/[^/]+$", path)
         if m and m.group(1) in _files:
             f = _files[m.group(1)]
@@ -80,8 +82,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _page(self, token: str) -> None:
-        data = lookup(token)[0]
-        payload = json.dumps({**data, "src": f"/a/{token}.mp3", "tab": True}).replace("</", "<\\/")
+        data, files, _ = lookup(token)
+        srcs = {"srcs": [f"/a/{token}/{i}.mp3" for i in range(len(files))]} if len(files) > 1 else {}
+        payload = json.dumps({**data, "src": f"/a/{token}.mp3", **srcs, "tab": True}).replace("</", "<\\/")
         body = player_html().replace(DATA_PLACEHOLDER, payload, 1).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -158,7 +161,15 @@ def _store() -> pathlib.Path:
     return cache_dir() / "player" / "tabs"
 
 
-def _save(token: str, data: dict, audio: pathlib.Path, src: dict) -> None:
+def _plain(v):
+    if isinstance(v, pathlib.Path):
+        return str(v)
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    return v
+
+
+def _save(token: str, data: dict, audio: list[pathlib.Path], src: dict) -> None:
     try:
         d = _store()
         d.mkdir(parents=True, exist_ok=True)
@@ -170,15 +181,14 @@ def _save(token: str, data: dict, audio: pathlib.Path, src: dict) -> None:
             except OSError:
                 pass
         tmp = d / f".{token}.tmp"
-        tmp.write_text(json.dumps({"data": data, "audio": str(audio),
-                                   "src": {k: str(v) if isinstance(v, pathlib.Path) else v for k, v in src.items()}}))
+        tmp.write_text(json.dumps({"data": data, "audio": _plain(audio), "src": {k: _plain(v) for k, v in src.items()}}))
         tmp.replace(d / f"{token}.json")
     except OSError:  # the player still works in this process
         pass
 
 
-def lookup(token: str) -> tuple[dict, pathlib.Path, dict] | None:
-    """(page data, compressed audio, export source) of a player shown by this or an earlier server process."""
+def lookup(token: str) -> tuple[dict, list[pathlib.Path], dict] | None:
+    """(page data, compressed audio per lane, export source) of a player shown by this or an earlier server process."""
     if not _TOKEN.match(token or ""):
         return None
     hit = _players.get(token)
@@ -189,21 +199,26 @@ def lookup(token: str) -> tuple[dict, pathlib.Path, dict] | None:
             for k in ("path", "dir"):
                 if src.get(k):
                     src[k] = pathlib.Path(src[k])
-            hit = _players[token] = (raw["data"], pathlib.Path(raw["audio"]), src)
+            if src.get("paths"):
+                src["paths"] = [pathlib.Path(x) for x in src["paths"]]
+            audio = raw["audio"]  # one file (older entries) or one per lane
+            hit = _players[token] = (raw["data"], [pathlib.Path(a) for a in ([audio] if isinstance(audio, str) else audio)], src)
         except (OSError, ValueError, KeyError, TypeError):
             return None
     return hit
 
 
-def register(token: str, data: dict, audio: pathlib.Path, src: dict | None = None) -> str:
+def register(token: str, data: dict, audio: pathlib.Path | list[pathlib.Path], src: dict | None = None) -> str:
     """Makes a player available at a local URL (also to later server processes) and returns it.
-    src = where a mix export reads from and writes to (path, dir, stem, names)."""
+    audio = its compressed audio, or one file per lane (several files mixed).
+    src = where a mix export reads from and writes to (path or paths, dir, stem, names)."""
     if not _TOKEN.match(token):
         raise ValueError("bad token")
     srv = _ensure_server()
     page = {k: v for k, v in data.items() if k not in ("audio_token", "tab_url")}
-    _players[token] = (page, pathlib.Path(audio), dict(src or {}))
-    _save(token, page, pathlib.Path(audio), dict(src or {}))
+    files = [pathlib.Path(a) for a in (audio if isinstance(audio, (list, tuple)) else [audio])]
+    _players[token] = (page, files, dict(src or {}))
+    _save(token, page, files, dict(src or {}))
     return f"http://127.0.0.1:{srv.server_address[1]}/p/{token}"
 
 
