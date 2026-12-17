@@ -1032,7 +1032,7 @@
   // data: URIs are turned into blob: URLs for the mixer (Web Audio on a media element).
   const playableUrl = (src) => !src.startsWith("data:") ? Promise.resolve(src)
     : fetch(src).then((r) => r.blob()).then((b) => URL.createObjectURL(b)).catch(() => src);
-  function load(data, src, srcs) {
+  function load(data, src, srcs, audioError) {
     S.data = data;
     pauseAll();
     M.extras.forEach((e) => { e.removeAttribute("src"); });
@@ -1079,7 +1079,8 @@
       if (data.selection && !(!inFrame && /[#&]t=/.test(location.hash)))
         audio.addEventListener("loadedmetadata", () => seek(data.selection[0]), { once: true });
       status("");
-    } else status("Audio data missing.");
+    } else status((audioError ? `Could not load the audio: ${audioError}.` : "The audio did not reach this card.")
+      + ($("tab").hidden ? "" : " Open in tab plays it."));
   }
 
   // Standalone file: data is embedded.
@@ -1094,30 +1095,35 @@
     const id = nextId++; pending.set(id, { resolve, reject }); send({ id, method, params });
   });
   const notify = (method, params) => send({ method, params });
+  // One lane's audio from the server, in parts: hosts limit how big one answer to a card may be.
+  async function fetchLane(token, lane) {
+    const get = async (part) => {
+      const r = await request("tools/call", { name: "player_audio", arguments: { token, lane, part } });
+      if (!r || r.isError) throw new Error((r && r.content && r.content[0] && r.content[0].text) || "no answer");
+      return r;
+    };
+    const first = await get(0), meta = first._meta || {};
+    if (meta["backlinegen/audio"]) return meta["backlinegen/audio"];  // an older server sends the whole file
+    const n = (first.structuredContent && first.structuredContent.parts) || 1, chunks = [meta["backlinegen/audio_part"]];
+    for (let i = 1; i < n; i++) chunks.push(((await get(i))._meta || {})["backlinegen/audio_part"]);
+    if (chunks.some((c) => !c)) throw new Error("the host left the audio out of the answer");
+    return "data:audio/mpeg;base64," + chunks.join("");
+  }
   async function onToolResult(res) {
     const data = res && res.structuredContent;
     if (!data) { status((res && res.content && res.content[0] && res.content[0].text) || "No player data."); return; }
-    let src = res._meta && res._meta["backlinegen/audio"];
-    const n = data.multi && data.peaks ? data.peaks.length : 1;
-    let srcs = (res._meta && res._meta["backlinegen/audios"]) || [];
-    if (n > 1 && srcs.length !== n && data.audio_token && hostCaps.serverTools) {  // several files: one per lane
+    const n = data.multi && data.peaks ? data.peaks.length : 1, meta = res._meta || {};
+    let srcs = meta["backlinegen/audios"] || (meta["backlinegen/audio"] ? [meta["backlinegen/audio"]] : []);
+    let audioError = "";
+    if (srcs.length !== n) {  // too big to come with the card: fetch each lane
+      srcs = [];
       try {
-        status(`Loading audio (${n} tracks)…`);
-        srcs = await Promise.all(Array.from({ length: n }, async (_, lane) => {
-          const r = await request("tools/call", { name: "player_audio", arguments: { token: data.audio_token, lane } });
-          if (r && r.isError) throw new Error((r.content && r.content[0] && r.content[0].text) || "no audio");
-          return r && r._meta && r._meta["backlinegen/audio"];
-        }));
-        src = srcs[0];
-      } catch (e) { status(`Could not fetch audio: ${e.message || e}`); srcs = []; }
-    } else if (!src && data.audio_token && hostCaps.serverTools) {
-      try {
-        status("Loading audio…");
-        const r = await request("tools/call", { name: "player_audio", arguments: { token: data.audio_token } });
-        src = r && r._meta && r._meta["backlinegen/audio"];
-      } catch (e) { status(`Could not fetch audio: ${e.message || e}`); }
+        if (!data.audio_token || !hostCaps.serverTools) throw new Error("this app does not let the card fetch it");
+        status(n > 1 ? `Loading audio (${n} tracks)…` : "Loading audio…");
+        for (let lane = 0; lane < n; lane++) srcs.push(await fetchLane(data.audio_token, lane));
+      } catch (e) { audioError = String(e.message || e).replace(/\.+$/, ""); srcs = []; }
     }
-    load(data, src, srcs);
+    load(data, srcs[0], srcs, audioError);
   }
   window.addEventListener("message", (ev) => {
     const m = ev.data;

@@ -17,7 +17,7 @@ from mcp.server.apps import Apps, client_supports_apps
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resources import Resource
-from mcp_types import CallToolResult, TextContent
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from .arrange import STYLES
 from .chords import parse_harte
@@ -179,7 +179,10 @@ def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir
     return _show_player(ctx, data, [uri], [mp3], src, html_dir, html_name, title, sel, open_in_browser)
 
 
-INLINE_AUDIO_MAX = 12 << 20  # base64 bytes of audio sent inline with the card; beyond, the card fetches per lane
+# Hosts drop what is too big, silently: Claude Code leaves off a result's _meta above 8 MiB of JSON, and the Claude
+# app refuses an answer to the card above 4 MiB. Stay well below both.
+INLINE_AUDIO_MAX = 7_500_000  # base64 bytes of audio sent inline with the card; beyond, the card fetches it in parts
+AUDIO_PART_BYTES = 3 << 19  # raw bytes per player_audio part (2 MiB as base64); divisible by 3, so parts concatenate
 
 
 def _show_player(ctx: Context, data: dict, uris: list[str], files: list["pathlib.Path"], src: dict,
@@ -217,12 +220,12 @@ def _show_player(ctx: Context, data: dict, uris: list[str], files: list["pathlib
             + (f", speed {data['speed']:.0%}" if data["speed"] != 1 else "") + "). " + extra_text +
             f"Standalone player (open in a browser): {html}" + (" - opened in the browser." if opened else ".")
             + (f" Browser tab (while this server runs): {data['tab_url']}" if data.get("tab_url") else ""))
-    if len(uris) == 1:
+    if sum(len(u) for u in uris) > INLINE_AUDIO_MAX:
+        meta = {}  # too big for one message: the card asks player_audio for each lane, in parts
+    elif len(uris) == 1:
         meta = {"backlinegen/audio": uris[0]}
-    elif sum(len(u) for u in uris) <= INLINE_AUDIO_MAX:
-        meta = {"backlinegen/audio": uris[0], "backlinegen/audios": uris}
     else:
-        meta = {}  # too big for one message: the card asks player_audio for each lane
+        meta = {"backlinegen/audios": uris}
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data, meta=meta)
 
 
@@ -257,15 +260,29 @@ def _multi_player(ctx: Context, audio: list[str], project_dir: str | None, start
 
 
 @apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_audio",
+           annotations=ToolAnnotations(read_only_hint=True),
            description="Audio data for a player card (called by the card itself; not for the model).")
 @_wrap
-def player_audio(token: str, lane: int = 0) -> CallToolResult:
+def player_audio(token: str, lane: int = 0, part: int | None = None) -> CallToolResult:
+    """part: 0-based piece of the lane's file as plain base64 (structured_content.parts = how many there are);
+    without it the whole file comes as one data: URI (cards from before parts existed)."""
     import base64
 
     files = _player(token)[0] or []
     path = files[lane] if 0 <= lane < len(files) else None
     if path is None or not path.exists():
         raise ValueError("unknown or expired audio token")
+    if part is not None:
+        size = path.stat().st_size
+        parts = max(1, -(-size // AUDIO_PART_BYTES))
+        if not 0 <= part < parts:
+            raise ValueError(f"part must be 0-{parts - 1}")
+        with path.open("rb") as f:
+            f.seek(part * AUDIO_PART_BYTES)
+            chunk = base64.b64encode(f.read(AUDIO_PART_BYTES)).decode("ascii")
+        return CallToolResult(content=[TextContent(type="text", text="audio data delivered")],
+                              structured_content={"ok": True, "parts": parts},
+                              meta={"backlinegen/audio_part": chunk})
     uri = "data:audio/mpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
     return CallToolResult(content=[TextContent(type="text", text="audio data delivered")],
                           structured_content={"ok": True}, meta={"backlinegen/audio": uri})
@@ -285,6 +302,7 @@ def _player(token: str) -> tuple["list[pathlib.Path] | None", "dict | None"]:
 
 
 @apps.tool(resource_uri=PLAYER_URI, visibility=["app"], name="player_tab_url",
+           annotations=ToolAnnotations(read_only_hint=True),
            description="Current browser-tab URL of a player card (called by the card itself; not for the model).")
 @_wrap
 def player_tab_url(token: str, fragment: str = "") -> CallToolResult:

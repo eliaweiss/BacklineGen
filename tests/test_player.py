@@ -233,6 +233,19 @@ def test_build_multi_and_tool(tmp_path, monkeypatch):
         assert base64.b64decode(a1.split(",", 1)[1]) == server._player_files[tok][1].read_bytes()
         with pytest.raises(Exception):
             server.player_audio(tok, 2)
+        # what hosts drop without a word: the first lane must not be sent twice, and big audio goes in parts
+        assert "backlinegen/audio" not in res.meta
+        monkeypatch.setattr(server, "INLINE_AUDIO_MAX", 1000)
+        for a in ([str(p) for p in paths[:2]], str(paths[0])):
+            assert not server.audio_player(None, audio=a).meta
+        monkeypatch.setattr(server, "AUDIO_PART_BYTES", 3000)
+        got = [server.player_audio(tok, 0, 0)]
+        n = got[0].structured_content["parts"]
+        got += [server.player_audio(tok, 0, i) for i in range(1, n)]
+        joined = "".join(r.meta["backlinegen/audio_part"] for r in got)
+        assert n > 1 and base64.b64decode(joined, validate=True) == server._player_files[tok][0].read_bytes()
+        with pytest.raises(Exception):
+            server.player_audio(tok, 0, n)
         out = server.player_export_mix(tok, [{"volume": 1}, {"mute": True}]).structured_content
         assert out["mix"] == "gtr 100% C, bass off" and abs(out["duration_s"] - 3.0) < 0.01
         assert pathlib.Path(out["path"]).parent == tmp_path
@@ -253,3 +266,26 @@ def test_build_multi_and_tool(tmp_path, monkeypatch):
         assert r.structured_content["mix"] == "long 100% C, short off"
     finally:
         webserve.shutdown()
+
+
+def test_card_audio_fits_the_message(tmp_path, monkeypatch):
+    """Lanes too big to come with the card are sent as lighter copies; the tab keeps the usual files."""
+    rng = np.random.default_rng(0)
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"lane{i}.wav"
+        sf.write(p, rng.normal(0, 0.1, (44100 * 6, 2)), 44100)
+        paths.append(p)
+    _, full, files = player.build_multi(paths, tmp_path / "c", "t")
+    total = sum(map(len, full))
+    for share in (0.9, 0.7, 0.4):
+        monkeypatch.setattr(player, "CARD_AUDIO_MAX", int(total * share))
+        _, uris, same = player.build_multi(paths, tmp_path / "c", "t")
+        assert len(uris) == 4 and sum(map(len, uris)) <= total * share and same == files
+    monkeypatch.setattr(player, "CARD_AUDIO_MAX", 1000)  # nothing fits: the usual files, fetched by the card
+    assert player.build_multi(paths, tmp_path / "c", "t")[1] == full
+
+
+def test_card_limit_is_below_the_server_limit():
+    from backlinegen import server
+    assert player.CARD_AUDIO_MAX < server.INLINE_AUDIO_MAX

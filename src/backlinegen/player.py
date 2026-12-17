@@ -21,14 +21,19 @@ from .audio import decode, require
 PLAYER_URI = "ui://backlinegen/player.html"
 DATA_PLACEHOLDER = "/*__BACKLINEGEN_DATA__*/null"
 PEAK_BINS = 1600
+# Some hosts do not let the card fetch audio, so all lanes together must fit in the one message that brings the card
+# (server.INLINE_AUDIO_MAX, 7.5 MB of base64; a little below it here).
+CARD_AUDIO_MAX = 7_400_000
+BITRATES = ((96, 64), (80, 56), (64, 40), (48, 32), (32, 24))  # (stereo, mono) kb/s, best first
 
 
 def player_html() -> str:
     return resources.files("backlinegen").joinpath("ui/player.html").read_text(encoding="utf-8")
 
 
-def encode_audio(path: pathlib.Path, cache: pathlib.Path, pad_to: float | None = None) -> tuple[pathlib.Path, int]:
-    """Compressed copy for the browser (MP3; 96 kb/s stereo, 64 kb/s mono). Returns (file, channels).
+def encode_audio(path: pathlib.Path, cache: pathlib.Path, pad_to: float | None = None,
+                 rate: tuple[int, int] = BITRATES[0]) -> tuple[pathlib.Path, int]:
+    """Compressed copy for the browser (MP3; rate = kb/s for stereo, mono). Returns (file, channels).
     pad_to: end with silence up to this length (s), so the lanes of a multi-file player all end together."""
     require("ffmpeg", "Install it, e.g. `brew install ffmpeg` or `apt install ffmpeg`.")
     from .preprocess import probe
@@ -36,14 +41,33 @@ def encode_audio(path: pathlib.Path, cache: pathlib.Path, pad_to: float | None =
     ch = min(2, max(1, probe(path)["channels"] or 1))
     st = path.stat()
     pad = f"|pad{pad_to:.3f}" if pad_to else ""
-    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ch}{pad}".encode()).hexdigest()[:12]
+    br = "" if rate == BITRATES[0] else f"|{rate}"
+    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ch}{pad}{br}".encode()).hexdigest()[:12]
     cache.mkdir(parents=True, exist_ok=True)
     out = cache / f"{path.stem[:40]}-{key}.mp3"
     if not out.exists():
         af = ["-af", f"apad=whole_dur={pad_to:.3f}"] if pad_to else []
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", str(ch), "-ar", "44100", *af,
-                        "-c:a", "libmp3lame", "-b:a", "96k" if ch == 2 else "64k", str(out)], check=True)
+                        "-c:a", "libmp3lame", "-b:a", f"{rate[0] if ch == 2 else rate[1]}k", str(out)], check=True)
     return out, ch
+
+
+def card_uris(paths: list[pathlib.Path], files: list[pathlib.Path], cache: pathlib.Path,
+              pad_to: float | None = None) -> list[str]:
+    """data: URIs of the lanes, small enough to come with the card: the usual compressed files, or lighter
+    copies of all lanes at the best bitrate that fits. Past the lowest bitrate (very long or very many files)
+    the usual files are returned, and the card has to fetch them."""
+    size = lambda fs: sum(4 * -(-f.stat().st_size // 3) + 32 for f in fs)
+    best = files
+    if size(files) > CARD_AUDIO_MAX:
+        for rate in BITRATES[1:]:
+            if size(files) * rate[1] / BITRATES[0][1] > 1.1 * CARD_AUDIO_MAX:
+                continue  # cannot fit: do not encode it
+            light = [encode_audio(p, cache, pad_to, rate)[0] for p in paths]
+            if size(light) <= CARD_AUDIO_MAX:
+                best = light
+                break
+    return ["data:audio/mpeg;base64," + base64.b64encode(f.read_bytes()).decode("ascii") for f in best]
 
 
 def peaks(path: pathlib.Path, lanes: int) -> tuple[list[list[float]], float]:
@@ -99,8 +123,7 @@ def build_multi(paths: list[pathlib.Path], cache: pathlib.Path, title: str, subt
         "markers": markers or [], "speed": max(0.25, min(2.0, float(speed or 1.0))),
         "selection": [round(float(selection[0]), 3), round(float(selection[1]), 3)] if selection else None,
     }
-    uris = ["data:audio/mpeg;base64," + base64.b64encode(f.read_bytes()).decode("ascii") for f in files]
-    return data, uris, files
+    return data, card_uris(paths, files, cache, pad_to=dur), files
 
 
 def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "",
@@ -119,8 +142,7 @@ def build(path: pathlib.Path, cache: pathlib.Path, title: str, subtitle: str = "
         "markers": markers or [], "speed": max(0.25, min(2.0, float(speed or 1.0))),
         "selection": [round(float(selection[0]), 3), round(float(selection[1]), 3)] if selection else None,
     }
-    uri = "data:audio/mpeg;base64," + base64.b64encode(mp3.read_bytes()).decode("ascii")
-    return data, uri, mp3
+    return data, card_uris([path], [mp3], cache)[0], mp3
 
 
 def write_standalone(data: dict, uri: str | list[str], out: pathlib.Path) -> pathlib.Path:
