@@ -83,6 +83,13 @@ def single_track(mid: mido.MidiFile, name: str) -> mido.MidiFile:
     return one
 
 
+def without_track(mid: mido.MidiFile, name: str) -> mido.MidiFile:
+    """The file without the instrument track `name` (e.g. "drums")."""
+    out = mido.MidiFile(type=1, ticks_per_beat=mid.ticks_per_beat)
+    out.tracks.extend(t for i, t in enumerate(mid.tracks) if i == 0 or t.name.lower() != name)
+    return out
+
+
 def note_on_times(path: pathlib.Path) -> list[float]:
     """Note-on times in seconds, read back through the file's tempo map."""
     t, out = 0.0, []

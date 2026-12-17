@@ -27,8 +27,12 @@ from .project import Project, chart_text
 INSTRUCTIONS = """BacklineGen builds a MIDI backing track (bass, keys, drums) that follows a free-tempo solo
 recording (guitar or piano): its beats, bars and chords. Workflow: analyze -> diagnose -> review chart /
 chord_timeline / beats -> fix timing (set_timing) first, then chords (set_chords) -> diagnose again ->
-render -> ask the user to listen to the *_split.wav (you cannot hear it). See the backlinegen skill for
-the full review guide."""
+render -> ask the user to listen to the *_split.wav (you cannot hear it). For drums of a particular kind
+(e.g. Persian, samba, any instrument the MIDI kit lacks), drum_loop makes them with a local AI model and
+fits them to the song's bars; instrument_sample lets the user hear a few bars of the chords on a real
+instrument (Hammond, Rhodes, strings). Build the MIDI backing first; use these when the user asks for a
+more realistic sound. Explain results in short, simple sentences. See the backlinegen skill for the full
+review guide."""
 
 _projects: dict[str, Project] = {}
 _player_files: dict[str, list["pathlib.Path"]] = {}  # audio_token -> compressed audio per lane, for player_audio
@@ -41,7 +45,7 @@ apps = Apps()
 # Modules in dependency order (a module after the ones it imports). server.py itself is not reloaded:
 # changing a tool's signature or adding a tool still needs a restart (and a new client session).
 _RELOAD_ORDER = ["audio", "chords", "arrange", "midi", "meter", "beats", "render", "preprocess", "freq",
-                 "separate", "denoise", "mixexport", "player", "project", "diagnose"]
+                 "separate", "denoise", "mixexport", "player", "loops", "project", "instruments", "diagnose"]
 # not webserve: it holds the running local web server and its registered players (open tabs).
 _PKG_DIR = pathlib.Path(__file__).parent
 _mtimes: dict[str, float] = {}
@@ -594,6 +598,91 @@ def render(project_dir: str, style: str | None = None, keys_program: int | None 
     p.update(**changes)
     paths = p.render(stems=stems)
     return "\n".join(f"{k}: {v}" for k, v in paths.items()) + f"\nbacking tuned {p.backing_tuning():+.1f} cents"
+
+
+@tool
+def drum_loop(project_dir: str, prompt: str | None = None, variations: int | None = None, seed: int | None = None,
+              pick: int | None = None, gain_db: float | None = None, raw_prompt: bool | None = None,
+              off: bool = False) -> str:
+    """Drums from an AI-made percussion loop instead of the MIDI drums, e.g. prompt "Persian tombak and daf",
+    "Brazilian samba batucada", "dry funk drum kit". Stable Audio 3 (local, Apple Silicon) makes `variations`
+    30 s loops at the song's tempo (default 4, ~4 s each); among those whose pattern repeats clearly, the
+    richest (longest pattern, most strong strokes) is cut into bars that fit the song's meter (also odd meters: a 3+2 bar is built from a 3-beat and a 2-beat
+    piece of the loop, each starting on a strong stroke) and warped so every beat lands on the recording's
+    beat. Then the project is rendered (like render): bass and keys from MIDI, drums from the loop. The
+    setting stays, so later renders keep the loop (the .mid keeps its MIDI drum track).
+    variations / seed: how many loops, and the first seed (another seed = other loops).
+    pick: use loop n (1-based, from the list in the answer) instead of the automatic choice.
+    gain_db: drum level (0 = default, about 4 dB under the recording in the mix).
+    The prompt describes the sound (instruments, style); the song's tempo and "no melody" are added. Don't
+    put a meter in it. raw_prompt=true sends it exactly as written (then include the BPM yourself).
+    off=true: back to the MIDI drums. Takes ~20-40 s on first use for a song. After it, ask the user to
+    listen to the split or mix file (you cannot hear it)."""
+    p = _open(project_dir)
+    if off:
+        p.update(drum_loop=None, drum_loop_pick=None)
+        paths = p.render()
+        return "drum loop off: MIDI drums again.\n" + "\n".join(f"{k}: {v}" for k, v in paths.items())
+    changes = {k: v for k, v in dict(drum_loop=prompt, drum_loop_variations=variations, drum_loop_seed=seed,
+                                     drum_loop_gain_db=gain_db, drum_loop_raw=raw_prompt).items() if v is not None}
+    if prompt is not None and raw_prompt is None:
+        changes["drum_loop_raw"] = False
+    if prompt is not None or seed is not None or variations is not None or pick is not None or raw_prompt is not None:
+        changes["drum_loop_pick"] = pick  # a new set of loops: automatic choice unless a loop is named
+    if not (changes.get("drum_loop") or p.settings.drum_loop):
+        raise ValueError("give a prompt describing the drums, e.g. 'Persian tombak and daf'")
+    p.update(**changes)
+    paths = p.render()
+    r = p.loop_report
+    lines = [f"prompt sent: {r['prompt']}", "loops (pattern length, strong strokes, how clearly it repeats 0-1):"]
+    for lp in r["loops"]:
+        mark = "  <- used" if lp["n"] == r["chosen"] else ""
+        lines.append(f"  {lp['n']}. {lp['file']}  " + ("unusable (no steady beat)" if lp.get("unusable") else
+                     f"{lp['pattern_beats']}-beat pattern, {lp['strong_strokes']} strong, repeat {lp['repeat_score']}")
+                     + mark)
+    lines.append(f"used loop {r['chosen']}: {r['pattern']}")
+    lines += [f"{k}: {v}" for k, v in paths.items()]
+    lines.append("Ask the user to listen. Other loops: pick=n; new loops: another seed; louder/softer: gain_db; "
+                 "MIDI drums again: off=true.")
+    return "\n".join(lines)
+
+
+@tool
+def instrument_sample(project_dir: str, instrument: str, first_bar: int = 1, last_bar: int = 8,
+                      strengths: list[float] | None = None, seed: int = 7, program: int | None = None,
+                      hold_chords: bool | None = None) -> str:
+    """A short sample of the chords in a real instrument's sound, e.g. instrument "Hammond B3 organ with a
+    rotary Leslie speaker", "warm Rhodes electric piano", "string section", "accordion". Use it when the
+    user wants to hear how the chords would sound on a real instrument (the normal keys part is a cheap
+    General MIDI sound). For a few bars only (at most 120 s): pick a section that shows the song's chords,
+    e.g. the first chord loop after the intro (bars with a chord, from `chart`), usually 8 bars.
+
+    How it works: the keys part of those bars is played with the closest General MIDI sound (organ,
+    strings, pads hold the chords), then a local AI model (Stable Audio 3) re-plays that audio in the
+    described sound. `strengths` = how much the model may change it: 0.3 and 0.4 keep the chords and the
+    timing (default: both, so the user can compare); 0.5 keeps the chords but plays its own rhythm; 0.6
+    and more plays other chords - don't use them unless the user asks for a freer part. Another `seed`
+    gives another tone. program / hold_chords: override the General MIDI source sound / held chords.
+    Nothing in the project changes; files go to <project>/samples/. About 10-20 s.
+
+    Then play the "all in a row" file for the user (audio_player(audio=...)) and ask in simple words
+    which version sounds best (you cannot hear it)."""
+    from .instruments import instrument_sample as make
+
+    p = _open(project_dir)
+    r = make(p, instrument, first_bar, last_bar, tuple(strengths) if strengths else (0.3, 0.4), seed, program,
+             hold_chords, log=_log)
+    lines = [f"bars {r['bars'][0]}-{r['bars'][1]} ({r['time_s'][0]:.2f}-{r['time_s'][1]:.2f} s): "
+             f"{' | '.join(r['chords'])}",
+             f"prompt sent: {r['prompt']}",
+             f"source: General MIDI program {r['source_program']}" + (", held chords" if r["held_chords"] else ""),
+             f"all versions in a row (1 s gap, with recording + bass + drums): {r['all_in_a_row']}",
+             "versions (in this order):"]
+    for i, f in enumerate(r["files"], 1):
+        lines.append(f"  {i}. {f['version']}: mix {f['mix']} | instrument only {f['instrument_only']}")
+    lines.append("Tell the user in simple words: 1 = the normal MIDI sound, then the real-instrument versions; "
+                 "lower strength = closer to the original notes and timing. Ask which they like.")
+    return "\n".join(lines)
 
 
 @tool

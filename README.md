@@ -116,6 +116,52 @@ lines up), are cached in `denoise.json`, and also write `_noise` with what was r
 whether any music went with it. For steady hiss, `preprocess_audio`'s FFmpeg denoiser with a noise
 sample (see `find_noise_sample`) is much faster.
 
+### AI drum loops (local, Apple Silicon)
+
+For drums the General MIDI kit can't play (a Persian tombak and daf, a darbuka, samba percussion),
+BacklineGen can make them with [Stable Audio 3](https://github.com/Stability-AI/stable-audio-3)
+Small-Music, on the Mac (MLX), and fit them to the song:
+
+```bash
+backlinegen song.mp3 --meter 3+2 --drum-loop "Persian tombak and daf"
+backlinegen song.mp3 --drum-loop "Persian tombak and daf" --drum-loop-pick 2   # use loop 2 of the 4
+backlinegen song.mp3 --drum-loop "Persian tombak and daf" --drum-loop-seed 10  # 4 new loops
+```
+
+1. Four 30 s percussion loops at the song's tempo, made in one Stable Audio 3 process (about 3 s each on
+   an M2 after the first), kept in `<project>/loops/`. The prompt is your words plus the tempo, "solo hand
+   drums" (when you name hand drums) or "solo percussion", "dry, no melody", and "6/8" when the song's
+   meter has 3-beat groups (with it most loops have 8-16 beat phrases instead of a plain 4-beat pattern).
+   `--drum-loop-raw` sends your prompt exactly as written.
+2. Each loop's beats are found (beat_this), its pattern length, and its strong strokes (the "1" is the
+   strongest low stroke: the tombak's "dum", a kick). Among the loops whose pattern repeats clearly, the
+   richest is used: the longest pattern (up to 8 beats), then the most strong strokes.
+3. Each bar is built from the loop group by group (3+2: a 3-beat and a 2-beat piece, each starting on a
+   strong stroke), so odd meters work although the model only plays simple ones.
+4. The pieces are joined and warped with a [Rubber Band](https://breakfastquay.com/rubberband/) time map,
+   so every beat lands on the recording's beat; pitch is kept.
+
+The loop replaces the MIDI drums in the audio (`_backing.wav`, `_mix.wav`, `_split.wav`,
+`_loop_drums.wav`); the `.mid` keeps its drum track. Setup (its own environment) and Rubber Band:
+
+```bash
+git clone https://github.com/Stability-AI/stable-audio-3 ~/work/stable-audio-3
+cd ~/work/stable-audio-3/optimized/mlx && ./install.sh -y --download sm-music   # ~1.7 GB of weights
+brew install rubberband
+```
+
+Elsewhere set `BACKLINEGEN_SA3_DIR` to the `optimized/mlx` folder.
+
+### Real-instrument chord samples
+
+The keys part uses a General MIDI soundfont. `instrument_sample` (MCP) plays a few bars of it with the
+closest MIDI sound (held chords for organ, strings, pads) and lets Stable Audio 3 re-play that audio as a
+described instrument ("Hammond B3 organ with a rotary Leslie speaker"). How much the model may change it
+("strength"), measured on a Hammond test: 0.3 and 0.4 keep the chords and the timing, 0.5 keeps the
+chords but not the timing, 0.6 and more changes the chords. Samples (MIDI version, 0.3, 0.4, each alone
+and mixed with the recording, bass and drums, plus all in a row) go to `<project>/samples/`; about 10 s
+for 8 bars on an M2. The project itself is not changed.
+
 **Fixing chords:** open `chords.csv`, change the `chord` column (e.g. `Dm` -> `D5`, `G` -> `G7`,
 `C/E`, `N` for no chord, `Dm F` for one chord per beat group) and run the same command again. Your edits are kept; only the MIDI and
 audio are regenerated (a few seconds). `--reanalyze` starts over from detection.
@@ -145,6 +191,8 @@ Tools:
 | Group | Tools |
 |---|---|
 | Backing track | `analyze`, `diagnose`, `chart`, `chord_timeline`, `beats`, `set_timing` (meter, phase, chord rate, `resync`, downbeat `anchors`), `set_chords`, `render`, `project_info` |
+| AI drum loops (Stable Audio 3, local) | `drum_loop` - drums of a kind from a text prompt, cut to the song's bars and warped onto its beats |
+| Real-instrument chord samples (Stable Audio 3, local) | `instrument_sample` - a few bars of the keys part re-played as a described instrument (Hammond, Rhodes, strings, ...), with the recording, bass and drums |
 | Stem separation (Demucs) | `separate_stems` (all stems or one stem + the rest; can feed a stem into a project), `set_source` |
 | Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise - fixed or learned from a noise sample of the file -, gain, loudness/peak normalise, pitch shift in cents, tempo, fades), `find_noise_sample` (quietest steady stretches as candidate noise samples, with a hiss / ringing notes / playing verdict) |
 | AI noise reduction (local models) | `denoise_music` (Mel-Band Roformer, normal / aggressive; can feed the result into a project), `denoise_speech` (DeepFilterNet 3, voice only) |
@@ -176,6 +224,8 @@ backlinegen song.mp3 --anchors none                 # clear anchors
 | Diagnosis | Grid confidence per section, downbeat evidence, home-chord landing positions (shift vs drift), chord decisions, suggested fixes | `diagnose.py` |
 | Preprocessing | FFmpeg filter chain in one pass; two-pass linear loudness normalisation; `afftdn` denoiser with its ~25 ms latency removed, optionally learning the noise profile from a sample placed in front of the audio and cut off afterwards | `preprocess.py` |
 | Frequency analysis | C (`native/freq.c`): radix-2 FFT, averaged Hann STFT, interpolated peaks, tuning estimate, band energy, pitch classes; built with `clang -O3`, loaded via ctypes, cached per source hash | `freq.py` |
+| Instrument samples (optional) | the keys part of a section in a General MIDI source sound, re-played by Stable Audio 3 audio-to-audio at low strength (keeps notes and timing) | `instruments.py` |
+| Drum loops (optional) | Stable Audio 3 Small-Music (MLX) loops; cycle and strong strokes from per-beat onset patterns and low-band energy; bars planned group by group; Rubber Band time map onto the beat grid | `loops.py` |
 | Stems (optional) | [Demucs](https://github.com/adefossez/demucs) htdemucs_6s / htdemucs_ft source separation | `separate.py` |
 
 **Why no LLM / AI audio model?** We tested audio LLMs and an audio-to-audio accompaniment model

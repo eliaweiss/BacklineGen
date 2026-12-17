@@ -5,11 +5,17 @@ import pathlib
 import numpy as np
 
 
-def track_beats(wav: pathlib.Path, device: str = "cpu") -> tuple[np.ndarray, np.ndarray]:
-    """(beat times, downbeat times) in seconds from beat_this (CPJKU). Weights download on first use."""
-    from beat_this.inference import File2Beats
+_trackers: dict = {}
 
-    beats, downbeats = File2Beats(checkpoint_path="final0", device=device, dbn=False)(str(wav))
+
+def track_beats(wav: pathlib.Path, device: str = "cpu") -> tuple[np.ndarray, np.ndarray]:
+    """(beat times, downbeat times) in seconds from beat_this (CPJKU). Weights download on first use;
+    the model is kept for the next call."""
+    if device not in _trackers:
+        from beat_this.inference import File2Beats
+
+        _trackers[device] = File2Beats(checkpoint_path="final0", device=device, dbn=False)
+    beats, downbeats = _trackers[device](str(wav))
     return np.asarray(beats, dtype=float), np.asarray(downbeats, dtype=float)
 
 

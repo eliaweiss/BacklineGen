@@ -63,6 +63,16 @@ def main(argv=None) -> None:
                    help="detune bass/keys by this many cents (default: match the recording's measured tuning; "
                         "0 = A440)")
     p.add_argument("--backing-gain-db", type=float, default=-3.0, help="backing level in the mix (default -3)")
+    p.add_argument("--drum-loop", metavar="PROMPT",
+                   help="drums from AI-made loops instead of the MIDI drums, e.g. \"Persian tombak and daf\" "
+                        "(Stable Audio 3, local; needs its own install, see README)")
+    p.add_argument("--drum-loop-variations", type=int, default=4, help="loops to generate (default 4); the "
+                   "one whose pattern repeats most clearly is used")
+    p.add_argument("--drum-loop-seed", type=int, default=0, help="first loop seed (another seed = other loops)")
+    p.add_argument("--drum-loop-pick", type=int, help="use loop N (1-based) instead of the automatic choice")
+    p.add_argument("--drum-loop-raw", action="store_true", help="send the --drum-loop prompt exactly as written "
+                   "(no tempo or 'no melody' added)")
+    p.add_argument("--drum-loop-gain-db", type=float, default=0.0, help="drum loop level (default 0)")
     p.add_argument("--diagnose", action="store_true", help="print the review report (problems + suggested fixes)")
     p.add_argument("--device", default="cpu", help="torch device for the models: cpu, mps, cuda (default cpu)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -85,7 +95,10 @@ def main(argv=None) -> None:
     proj.update(meter=args.meter, phase=args.phase, chord_rate=args.chord_rate, resync=parse_resync(args.resync),
                 flip_share=args.flip_share, beat_ms=args.beat_ms, style=args.style, bass_program=args.bass_program,
                 keys_program=args.keys_program, count_in=args.count_in, humanize=args.humanize, seed=args.seed,
-                backing_gain_db=args.backing_gain_db, soundfont=args.soundfont, tuning_cents=args.tuning_cents)
+                backing_gain_db=args.backing_gain_db, soundfont=args.soundfont, tuning_cents=args.tuning_cents,
+                drum_loop=args.drum_loop, drum_loop_variations=args.drum_loop_variations,
+                drum_loop_seed=args.drum_loop_seed, drum_loop_pick=args.drum_loop_pick, drum_loop_raw=args.drum_loop_raw,
+                drum_loop_gain_db=args.drum_loop_gain_db)
     proj.analyze(reanalyze=args.reanalyze, device=args.device)
     lay = proj.layout()
     import numpy as np

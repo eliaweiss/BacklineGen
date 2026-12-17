@@ -26,7 +26,7 @@ from .chords import (bar_cell, change_times, parse_bass_line, parse_cell, per_sp
                      write_csv)
 from .meter import (DEFAULT_GROUPING, beat_accents, detect_beats_per_bar, find_downbeat, meter_name,
                     parse_meter)
-from .midi import build_midi, grid_time, note_on_times, single_track
+from .midi import build_midi, grid_time, note_on_times, single_track, without_track
 
 ANALYSIS_SR = 22050
 Log = Callable[[str], None]
@@ -54,6 +54,12 @@ class Settings:
     backing_gain_db: float = -3.0
     soundfont: str | None = None
     tuning_cents: float | None = None  # backing detune; None = match the recording (measured), 0 = A440
+    drum_loop: str | None = None     # prompt for AI drum loops (Stable Audio 3) that replace the MIDI drums in the audio
+    drum_loop_seed: int = 0          # first seed; loops seed .. seed + variations - 1
+    drum_loop_raw: bool = False      # send the prompt as written (no tempo / "no melody" added)
+    drum_loop_variations: int = 4    # loops generated; the one whose pattern repeats most clearly is used
+    drum_loop_pick: int | None = None  # use this loop (1-based) instead of the automatic choice
+    drum_loop_gain_db: float = 0.0   # drum loop level (0 = about 4 dB under the recording in the mix)
 
     LAYOUT_FIELDS = ("meter", "phase", "chord_rate", "resync", "anchors", "flip_share", "beat_ms")
 
@@ -349,8 +355,8 @@ class Project:
                 f.write(f"{float(r['start_s']):.4f}\t{float(r['start_s']):.4f}\t{r['bar']}: {r['chord']}\n")
 
     # ── MIDI + audio ────────────────────────────────────────────────────────
-    def build(self) -> tuple[pathlib.Path, int, float]:
-        """Writes <name>_backing.mid. Returns (path, number of notes, max timing error in ms)."""
+    def build(self, out: pathlib.Path | None = None) -> tuple[pathlib.Path, int, float]:
+        """Writes <name>_backing.mid (or `out`). Returns (path, number of notes, max timing error in ms)."""
         lay, s = self.layout(), self.settings
         rows = self.chart()
         groups_per_bar = [bar_groups(lay.grouping, length) for _, length in lay.bars]
@@ -372,7 +378,7 @@ class Project:
         mid = build_midi(notes, lay.grid, lay.bars, markers, {"bass": s.bass_program, "keys": s.keys_program,
                           **({"drums": STYLES[s.style].kit} if STYLES[s.style].kit is not None else {})},
                          self.backing_tuning())
-        path = self.dir / f"{self.name}_backing.mid"
+        path = out or self.dir / f"{self.name}_backing.mid"
         mid.save(path)
         got = np.array(sorted(note_on_times(path)))
         want = np.array(sorted(grid_time(lay.grid, nt.start) for nt in notes))
@@ -402,11 +408,37 @@ class Project:
         mid_path, _, _ = self.build()
         s = self.settings
         sf2 = pathlib.Path(s.soundfont).expanduser() if s.soundfont else default_soundfont()
-        backing = render(mid_path, self.dir / f"{self.name}_backing.wav", sf2)
-        paths = {"midi": mid_path, "backing": self.dir / f"{self.name}_backing.wav"}
+        backing_wav = self.dir / f"{self.name}_backing.wav"
+        loop = None
+        if s.drum_loop:
+            # the audio uses the AI drum loop instead of the MIDI drums (the .mid keeps its drum track)
+            import soundfile as sf
+
+            from .loops import loop_drums
+            from .render import SR
+
+            tmp_mid = self.dir / f"{self.name}_backing_nodrums.mid"
+            without_track(self._mid, "drums").save(tmp_mid)
+            backing = render(tmp_mid, backing_wav, sf2)
+            tmp_mid.unlink(missing_ok=True)
+            n = max(len(backing), int(round((self.layout().grid[-1] + 2) * SR)))
+            loop, self.loop_report = loop_drums(self, n, self.log)
+            backing = np.pad(backing, ((0, n - len(backing)), (0, 0))) + loop[:n]
+            sf.write(backing_wav, backing, SR)
+        else:
+            backing = render(mid_path, backing_wav, sf2)
+        paths = {"midi": mid_path, "backing": backing_wav}
+        if loop is not None:
+            paths["loop_drums"] = self.dir / f"{self.name}_loop_drums.wav"
         paths.update(write_mixes(self.source, backing, self.dir / self.name, s.backing_gain_db))
         if stems:
             for inst in ("bass", "keys", "drums"):
+                if inst == "drums" and loop is not None:
+                    import shutil
+
+                    shutil.copyfile(self.dir / f"{self.name}_loop_drums.wav", self.dir / f"{self.name}_drums.wav")
+                    paths[inst] = self.dir / f"{self.name}_drums.wav"
+                    continue
                 sm = self.dir / f"{self.name}_{inst}.mid"
                 single_track(self._mid, inst).save(sm)
                 render(sm, self.dir / f"{self.name}_{inst}.wav", sf2)
