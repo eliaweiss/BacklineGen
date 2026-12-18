@@ -464,9 +464,13 @@
     $("mixSplit").textContent = n === 2 ? "Pan: L / R" : "Pan: spread";
     $("mixSplit").title = data.multi ? "Spread the tracks from left to right (hear each one apart)"
       : "Recording left, backing right (check timing ear by ear)";
+    const preset = Array.isArray(data.lane_mix) ? data.lane_mix : [];  // mixer settings chosen by the tool call
     for (let i = 0; i < n; i++) {
-      M.lanes.push({ name: (data.lane_labels && data.lane_labels[i]) || `Track ${i + 1}`, vol: 1, pan: pans[i] ?? 0,
-                     defPan: pans[i] ?? 0, mute: false, solo: false, gain: null, panner: null });
+      const p = preset[i] || {};
+      const num = (v, lo, hi, d) => (typeof v === "number" && isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d);
+      M.lanes.push({ name: (data.lane_labels && data.lane_labels[i]) || `Track ${i + 1}`,
+                     vol: num(p.vol, 0, 1.5, 1), pan: num(p.pan, -1, 1, pans[i] ?? 0),
+                     defPan: pans[i] ?? 0, mute: !!p.mute, solo: !!p.solo, gain: null, panner: null });
     }
     const box = $("lanes");
     box.innerHTML = "";
@@ -502,6 +506,7 @@
       box.appendChild(row);
     });
     applyMix();
+    if (preset.some((p) => p)) showMixer(true);  // preset settings: show them
     updateExportRow();
   }
   function ensureGraph() {

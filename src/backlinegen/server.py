@@ -131,13 +131,18 @@ def _fmt(t: float) -> str:
     "files: they play together from 0 s, one lane each with the same mixer (e.g. stems, a recording and its "
     "backing, takes); labels names the lanes (default: the file names); with project_dir as well, the "
     "project's bar lines and chords are drawn over them. start_s/end_s preselect a "
-    "section, speed sets the initial speed (0.25-2.0). Hosts without MCP App cards get a standalone HTML "
-    "player file instead (open_in_browser=true opens it)."))
+    "section, speed sets the initial speed (0.25-2.0). lanes presets the mixer (any player with 2+ lanes: "
+    "split, or a list of files), same format as export_mix: by lane name (the labels, or recording / backing "
+    "for split), e.g. {\"Rhodes\": {\"volume\": 1.5}, \"Guitar\": {\"volume\": 0.6}, \"Rhodes 0.4\": "
+    "{\"mute\": true}}, or a list in lane order; volume 0-1.5 (1 = 100 %), pan -1 left .. 1 right, mute, solo. "
+    "The card then opens with the mixer showing those settings, and the user can still change them. "
+    "Hosts without MCP App cards get a standalone HTML player file instead (open_in_browser=true opens it)."))
 @_wrap
 def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir: str | None = None,
                  which: str = "mix", start_s: float | None = None, end_s: float | None = None, speed: float = 1.0,
                  show_bars: bool = True, open_in_browser: bool = False,
-                 labels: list[str] | None = None) -> CallToolResult:
+                 labels: list[str] | None = None,
+                 lanes: dict[str, dict] | list[dict] | None = None) -> CallToolResult:
     import pathlib
 
     from . import player
@@ -146,7 +151,8 @@ def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir
     if isinstance(audio, (list, tuple)):
         audio = [a for a in audio if a]
         if len(audio) > 1:
-            return _multi_player(ctx, audio, project_dir, start_s, end_s, speed, show_bars, open_in_browser, labels)
+            return _multi_player(ctx, audio, project_dir, start_s, end_s, speed, show_bars, open_in_browser, labels,
+                                 lanes)
         audio = audio[0] if audio else None
     if bool(audio) == bool(project_dir):
         raise ValueError("give either audio or project_dir (or audio as a list of files to mix, with project_dir "
@@ -180,7 +186,51 @@ def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir
                                   split_lanes=(which == "split"))
     src = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"), "names": data.get("lane_labels") or []}
     html_name = f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html"
-    return _show_player(ctx, data, [uri], [mp3], src, html_dir, html_name, title, sel, open_in_browser)
+    extra = _preset_mix(data, lanes)
+    return _show_player(ctx, data, [uri], [mp3], src, html_dir, html_name, title, sel, open_in_browser, extra)
+
+
+def _preset_mix(data: dict, lanes) -> str:
+    """Put mixer presets (export_mix's `lanes` format) into the card data as lane_mix; returns a sentence."""
+    if not lanes:
+        return ""
+    from . import mixexport
+
+    names = list(data.get("lane_labels") or [])
+    n = len(data.get("peaks") or [])
+    if n < 2:
+        raise ValueError("lanes needs a player with 2 or more lanes: which='split', or audio=[file, file, ...]")
+    if isinstance(lanes, dict):
+        unknown = [k for k in lanes if k not in names]
+        if unknown:
+            raise ValueError(f"no lane named {', '.join(map(repr, unknown))}; the lanes are {', '.join(map(repr, names))}")
+        items = [lanes.get(nm) for nm in names]
+    else:
+        if len(lanes) > n:
+            raise ValueError(f"{len(lanes)} lane settings for {n} lanes")
+        items = list(lanes) + [None] * (n - len(lanes))
+    out = []
+    for d in items:
+        if not d:
+            out.append(None)
+            continue
+        lane = mixexport.Lane.parse(d)
+        e = {}
+        if "volume" in d or "vol" in d:
+            e["vol"] = lane.volume
+        if "pan" in d:
+            e["pan"] = lane.pan
+        if "mute" in d:
+            e["mute"] = lane.mute
+        if "solo" in d:
+            e["solo"] = lane.solo
+        out.append(e)
+    data["lane_mix"] = out
+    pans = data.get("lane_pan") or [0.0] * n
+    shown = [mixexport.Lane.parse({"volume": (e or {}).get("vol", 1.0), "pan": (e or {}).get("pan", pans[i]),
+                                   "mute": (e or {}).get("mute", False), "solo": (e or {}).get("solo", False)})
+             for i, e in enumerate(out)]
+    return f"Mixer opened with: {mixexport.describe(shown, names or [f'Track {i + 1}' for i in range(n)])}. "
 
 
 # Hosts drop what is too big, silently: Claude Code leaves off a result's _meta above 8 MiB of JSON, and the Claude
@@ -234,7 +284,7 @@ def _show_player(ctx: Context, data: dict, uris: list[str], files: list["pathlib
 
 
 def _multi_player(ctx: Context, audio: list[str], project_dir: str | None, start_s, end_s, speed, show_bars: bool,
-                  open_in_browser: bool, labels: list[str] | None) -> CallToolResult:
+                  open_in_browser: bool, labels: list[str] | None, lanes=None) -> CallToolResult:
     from . import player
     from .render import cache_dir
 
@@ -260,6 +310,7 @@ def _multi_player(ctx: Context, audio: list[str], project_dir: str | None, start
     lens = ", ".join(f"{n} {_fmt(d)}" for n, d in zip(data["lane_labels"], data["lane_durations"]))
     extra = (f"Lanes (one per file, from 0 s; shorter ones end in silence): {lens}. The Mixer button has volume, "
              f"mute, solo, pan per lane and Export mix (also export_mix(audio=[same files], lanes=...)). ")
+    extra += _preset_mix(data, lanes)
     return _show_player(ctx, data, uris, files, src, cache, f"{stem}_mix_player.html", title, sel, open_in_browser, extra)
 
 

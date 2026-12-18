@@ -160,7 +160,7 @@ def instrument_sample(project, instrument: str, first_bar: int = 1, last_bar: in
 
     gain = 10 ** (s.backing_gain_db / 20)
     bed = rec + (bass + drums) * gain                      # the song as it is, without keys
-    target = _rms(rec) * 10 ** (-7 / 20)                   # the instrument a bit under the recording
+    target = _rms(rec) * 10 ** (-2 / 20)                   # about as loud as the recording (-7 dB was buried)
     versions = [("midi", f"General MIDI sound (program {program}, the source)", keys)]
     for x, job in zip(strengths, jobs):
         y, ysr = sf.read(job["out"], always_2d=True, dtype="float32")

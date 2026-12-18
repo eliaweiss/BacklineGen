@@ -289,3 +289,26 @@ def test_card_audio_fits_the_message(tmp_path, monkeypatch):
 def test_card_limit_is_below_the_server_limit():
     from backlinegen import server
     assert player.CARD_AUDIO_MAX < server.INLINE_AUDIO_MAX
+
+
+def test_player_opens_with_preset_mixer(tmp_path, monkeypatch):
+    from backlinegen import server
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    _tone(tmp_path / "a.wav", 44100, 1.0, 220, 0.5)
+    _tone(tmp_path / "b.wav", 44100, 1.0, 330, 0.5)
+    files = [str(tmp_path / "a.wav"), str(tmp_path / "b.wav")]
+    monkeypatch.setattr(server, "client_supports_apps", lambda ctx: True)
+    res = server.audio_player(None, audio=files, labels=["Guitar", "Rhodes"],
+                              lanes={"Rhodes": {"volume": 150}, "Guitar": {"volume": 0.6, "pan": -0.5}})
+    d = res.structured_content
+    assert d["lane_mix"] == [{"vol": 0.6, "pan": -0.5}, {"vol": 1.5}]   # percent accepted; only given keys sent
+    assert "Mixer opened with: Guitar 60% L50, Rhodes 150% C" in res.content[0].text
+    res = server.audio_player(None, audio=files, lanes=[None, {"mute": True}])
+    assert res.structured_content["lane_mix"] == [None, {"mute": True}]
+    with pytest.raises(Exception, match="no lane named 'Keys'"):
+        server.audio_player(None, audio=files, labels=["Guitar", "Rhodes"], lanes={"Keys": {"volume": 1}})
+    with pytest.raises(Exception, match="2 or more lanes"):
+        server.audio_player(None, audio=files[0], lanes={"a": {"volume": 1}})
+    html = (pathlib.Path(server.__file__).parent / "ui" / "player.html").read_text()
+    assert "data.lane_mix" in html  # the card reads the presets
