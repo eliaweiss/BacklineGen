@@ -531,11 +531,17 @@
       M.lanes.forEach((L, i) => {
         L.gain = ctx.createGain();
         L.panner = ctx.createStereoPanner();
+        const on = laneOn(i);
+        L.gain.gain.value = on ? L.vol : 0;  // start at the lane's level, no ramp from 1 on a muted lane
+        L.panner.pan.value = L.pan;
         if (split) split.connect(L.gain, i);
         else ctx.createMediaElementSource(M.els[i]).connect(L.gain);  // several files: a lane per file
         L.gain.connect(L.panner);
         L.panner.connect(ctx.destination);
       });
+      // Before the graph, mute / volume were set on the elements themselves (applyMix fallback). From now on
+      // the gain nodes do it: a still-muted element would feed silence into the graph and never play again.
+      if (M.extras.length) M.els.forEach((e) => { e.muted = false; e.volume = 1; });
       M.ctx = ctx;
       applyMix();
     } catch (e) {
@@ -543,10 +549,13 @@
       status(`Mixer unavailable in this browser (${e.message || e}); playing the plain file.`);
     }
   }
+  function laneOn(i) {  // not muted, not silenced by another lane's solo
+    const L = M.lanes[i], anySolo = M.lanes.some((x) => x.solo);
+    return !L.mute && (!anySolo || L.solo);
+  }
   function applyMix() {
-    const anySolo = M.lanes.some((x) => x.solo);
     M.lanes.forEach((L, i) => {
-      const on = !L.mute && (!anySolo || L.solo);
+      const on = laneOn(i);
       if (M.ctx) {
         const t = M.ctx.currentTime;
         L.gain.gain.setTargetAtTime(on ? L.vol : 0, t, 0.015);
