@@ -21,10 +21,12 @@ from .audio import decode, require
 PLAYER_URI = "ui://backlinegen/player.html"
 DATA_PLACEHOLDER = "/*__BACKLINEGEN_DATA__*/null"
 PEAK_BINS = 1600
-# Some hosts do not let the card fetch audio, so all lanes together must fit in the one message that brings the card
-# (server.INLINE_AUDIO_MAX, 7.5 MB of base64; a little below it here).
-CARD_AUDIO_MAX = 7_400_000
-BITRATES = ((96, 64), (80, 56), (64, 40), (48, 32), (32, 24))  # (stereo, mono) kb/s, best first
+# Some hosts do not let the card fetch audio (the Claude app refuses the card's tool calls), so all lanes together
+# must fit in the one message that brings the card (server.INLINE_AUDIO_MAX, 3.6 MB of base64; a little below it).
+CARD_AUDIO_MAX = 3_400_000
+BITRATES = ((96, 64),)  # (stereo, mono) kb/s of the usual MP3 copies
+OPUS_MIN_KBPS = 6  # lighter card copies are Opus at the rate that fits; below this the card fetches the MP3s
+OPUS_STEREO_KBPS = 24  # below this a lighter copy is mono
 
 
 def player_html() -> str:
@@ -52,22 +54,48 @@ def encode_audio(path: pathlib.Path, cache: pathlib.Path, pad_to: float | None =
     return out, ch
 
 
+def encode_opus(path: pathlib.Path, cache: pathlib.Path, kbps: int, pad_to: float | None = None) -> pathlib.Path:
+    """Light Ogg Opus copy for the card (Opus keeps music listenable at rates where MP3 falls apart)."""
+    require("ffmpeg", "Install it, e.g. `brew install ffmpeg` or `apt install ffmpeg`.")
+    from .preprocess import probe
+
+    ch = 2 if (probe(path)["channels"] or 1) >= 2 and kbps >= OPUS_STEREO_KBPS else 1
+    st = path.stat()
+    pad = f"|pad{pad_to:.3f}" if pad_to else ""
+    key = hashlib.sha1(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}|opus{kbps}|{ch}{pad}".encode()).hexdigest()[:12]
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / f"{path.stem[:40]}-{key}.ogg"
+    if not out.exists():
+        af = ["-af", f"apad=whole_dur={pad_to:.3f}"] if pad_to else []
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ac", str(ch), "-ar", "48000", *af,
+                        "-c:a", "libopus", "-b:a", f"{kbps}k", "-vbr", "constrained", str(out)], check=True)
+    return out
+
+
+def data_uri(f: pathlib.Path) -> str:
+    mime = "audio/ogg" if f.suffix == ".ogg" else "audio/mpeg"
+    return f"data:{mime};base64," + base64.b64encode(f.read_bytes()).decode("ascii")
+
+
 def card_uris(paths: list[pathlib.Path], files: list[pathlib.Path], cache: pathlib.Path,
               pad_to: float | None = None) -> list[str]:
-    """data: URIs of the lanes, small enough to come with the card: the usual compressed files, or lighter
-    copies of all lanes at the best bitrate that fits. Past the lowest bitrate (very long or very many files)
-    the usual files are returned, and the card has to fetch them."""
+    """data: URIs of the lanes, small enough to come with the card: the usual MP3s, or Opus copies of all lanes
+    at the best bitrate that fits. Only past OPUS_MIN_KBPS (hours of audio) are the usual files returned, and the
+    card has to fetch them."""
+    from .preprocess import probe
+
     size = lambda fs: sum(4 * -(-f.stat().st_size // 3) + 32 for f in fs)
-    best = files
-    if size(files) > CARD_AUDIO_MAX:
-        for rate in BITRATES[1:]:
-            if size(files) * rate[1] / BITRATES[0][1] > 1.1 * CARD_AUDIO_MAX:
-                continue  # cannot fit: do not encode it
-            light = [encode_audio(p, cache, pad_to, rate)[0] for p in paths]
-            if size(light) <= CARD_AUDIO_MAX:
-                best = light
-                break
-    return ["data:audio/mpeg;base64," + base64.b64encode(f.read_bytes()).decode("ascii") for f in best]
+    if size(files) <= CARD_AUDIO_MAX:
+        return [data_uri(f) for f in files]
+    dur = pad_to or max(probe(p)["duration_s"] for p in paths) or 1.0
+    raw = CARD_AUDIO_MAX * 3 / 4 - 4096 * len(paths)  # bytes of audio, less the Ogg headers
+    kbps = raw * 8 / 1000 / (len(paths) * dur) * 0.95  # constrained VBR runs a little over
+    while kbps >= OPUS_MIN_KBPS:
+        light = [encode_opus(p, cache, min(96, int(kbps)), pad_to) for p in paths]
+        if size(light) <= CARD_AUDIO_MAX:
+            return [data_uri(f) for f in light]
+        kbps *= 0.85
+    return [data_uri(f) for f in files]
 
 
 def peaks(path: pathlib.Path, lanes: int) -> tuple[list[list[float]], float]:
