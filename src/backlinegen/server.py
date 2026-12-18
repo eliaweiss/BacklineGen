@@ -186,6 +186,8 @@ def audio_player(ctx: Context, audio: str | list[str] | None = None, project_dir
                                   split_lanes=(which == "split"))
     src = {"path": path, "dir": html_dir, "stem": path.stem.replace(" ", "_"), "names": data.get("lane_labels") or []}
     html_name = f"{pathlib.Path(title.replace(' — ', '_')).stem.replace(' ', '_')}_player.html"
+    # how to open this player again (the card's "Copy mix" puts it in the text for the chat)
+    data["open_args"] = {"project_dir": str(p.dir), "which": which} if project_dir else {"audio": str(path)}
     extra = _preset_mix(data, lanes)
     return _show_player(ctx, data, [uri], [mp3], src, html_dir, html_name, title, sel, open_in_browser, extra)
 
@@ -233,9 +235,10 @@ def _preset_mix(data: dict, lanes) -> str:
     return f"Mixer opened with: {mixexport.describe(shown, names or [f'Track {i + 1}' for i in range(n)])}. "
 
 
-# Hosts drop what is too big, silently: Claude Code leaves off a result's _meta above 8 MiB of JSON, and the Claude
-# app refuses an answer to the card above 4 MiB. Stay well below both.
-INLINE_AUDIO_MAX = 7_500_000  # base64 bytes of audio sent inline with the card; beyond, the card fetches it in parts
+# Hosts drop what is too big, silently: the Claude app (a Claude Code session in it) gave the card no _meta for a
+# 5.5 MB result, and it refuses the card's own tool calls, so the audio must come with the card. Keep the whole
+# result below 4 MB (player.card_uris makes lighter Opus copies to fit).
+INLINE_AUDIO_MAX = 3_600_000  # base64 bytes of audio sent inline with the card; beyond, the card fetches it in parts
 AUDIO_PART_BYTES = 3 << 19  # raw bytes per player_audio part (2 MiB as base64); divisible by 3, so parts concatenate
 
 
@@ -258,7 +261,8 @@ def _show_player(ctx: Context, data: dict, uris: list[str], files: list["pathlib
     except OSError as e:
         _log(f"player tab page not available: {e}")
     html_dir.mkdir(parents=True, exist_ok=True)
-    html = player.write_standalone(data, uris if len(uris) > 1 else uris[0], html_dir / html_name)
+    full = [player.data_uri(f) for f in files]  # the page keeps the usual quality; the card may get lighter copies
+    html = player.write_standalone(data, full if len(full) > 1 else full[0], html_dir / html_name)
     shown = client_supports_apps(ctx)
     opened = False
     if open_in_browser:
@@ -310,6 +314,8 @@ def _multi_player(ctx: Context, audio: list[str], project_dir: str | None, start
     lens = ", ".join(f"{n} {_fmt(d)}" for n, d in zip(data["lane_labels"], data["lane_durations"]))
     extra = (f"Lanes (one per file, from 0 s; shorter ones end in silence): {lens}. The Mixer button has volume, "
              f"mute, solo, pan per lane and Export mix (also export_mix(audio=[same files], lanes=...)). ")
+    data["open_args"] = {"audio": [str(x) for x in paths], "labels": data["lane_labels"],
+                         **({"project_dir": str(_open(project_dir).dir)} if project_dir else {})}
     extra += _preset_mix(data, lanes)
     return _show_player(ctx, data, uris, files, src, cache, f"{stem}_mix_player.html", title, sel, open_in_browser, extra)
 
@@ -700,37 +706,50 @@ def drum_loop(project_dir: str, prompt: str | None = None, variations: int | Non
 
 @tool
 def instrument_sample(project_dir: str, instrument: str, first_bar: int = 1, last_bar: int = 8,
-                      strengths: list[float] | None = None, seed: int = 7, program: int | None = None,
-                      hold_chords: bool | None = None) -> str:
-    """A short sample of the chords in a real instrument's sound, e.g. instrument "Hammond B3 organ with a
-    rotary Leslie speaker", "warm Rhodes electric piano", "string section", "accordion". Use it when the
-    user wants to hear how the chords would sound on a real instrument (the normal keys part is a cheap
-    General MIDI sound). For a few bars only (at most 120 s): pick a section that shows the song's chords,
-    e.g. the first chord loop after the intro (bars with a chord, from `chart`), usually 8 bars.
+                      part: str | None = None, strengths: list[float] | None = None, seed: int = 7,
+                      program: int | None = None, hold_chords: bool | None = None) -> str:
+    """A short sample of a part in a real instrument's sound. ANY instrument and any part - never refuse.
+    Use it when the user wants to hear how something would sound on a real instrument (the normal backing is
+    a cheap General MIDI sound). For a few bars (at most 120 s; longer is shortened): pick a section that shows
+    the song, e.g. the first chord loop after the intro (bars with a chord, from `chart`), usually 8.
 
-    How it works: the keys part of those bars is played with the closest General MIDI sound (organ,
-    strings, pads hold the chords), then a local AI model (Stable Audio 3) re-plays that audio in the
-    described sound. `strengths` = how much the model may change it: 0.3 and 0.4 keep the chords and the
-    timing (default: both, so the user can compare); 0.5 keeps the chords but plays its own rhythm; 0.6
-    and more plays other chords - don't use them unless the user asks for a freer part. Another `seed`
-    gives another tone. program / hold_chords: override the General MIDI source sound / held chords.
+    part (default from the instrument's name):
+      keys      the chords: "Hammond B3 organ with a rotary Leslie speaker", "warm Rhodes", "string section",
+                "accordion", "oud" (anything that isn't bass, drums or a melody instrument)
+      bass      the bass line: "fretless bass", "upright bass", "synth bass"
+      drums     the drum part: "real jazz drum kit", "brushes"
+      melody    a melody over the song: "flute", "alto sax", "violin", "trumpet", "ney" - a simple line
+                written from the chords (chord tones on the strong beats, scale steps between), played by
+                the AI in that sound; another `seed` writes another line
+      recording the user's own recording re-played in another sound ("my guitar as a flute"); 0.3 keeps
+                their notes best
+    How it works: the part of those bars is played with the closest General MIDI sound (organ, strings, pads
+    hold the chords; fretless/upright/synth bass), then a local AI model (Stable Audio 3) re-plays that audio
+    in the described sound. `strengths` = how much the model may change it: 0.3 and 0.4 keep the notes and
+    the timing (default: both, so the user can compare); 0.5 keeps the notes but plays its own rhythm; 0.6 and
+    more plays other notes - use it only if the user wants a freer part. Another `seed` gives another tone.
+    program / hold_chords: override the General MIDI source sound / held chords (keys).
     Nothing in the project changes; files go to <project>/samples/. About 10-20 s.
 
-    Then play the "all in a row" file for the user (audio_player(audio=...)) and ask in simple words
-    which version sounds best (you cannot hear it)."""
+    Then play the "all in a row" file for the user (audio_player(audio=...)), or the parts as lanes so they
+    can mix, and ask in simple words which version sounds best (you cannot hear it). Pass on the answer's
+    notes (e.g. a bass needs headphones: laptop speakers play almost none of it)."""
     from .instruments import instrument_sample as make
 
     p = _open(project_dir)
     r = make(p, instrument, first_bar, last_bar, tuple(strengths) if strengths else (0.3, 0.4), seed, program,
-             hold_chords, log=_log)
-    lines = [f"bars {r['bars'][0]}-{r['bars'][1]} ({r['time_s'][0]:.2f}-{r['time_s'][1]:.2f} s): "
+             hold_chords, part, log=_log)
+    src = (f"General MIDI program {r['source_program']}" if r["source_program"] is not None
+           else "the General MIDI drum kit")
+    lines = [f"part: {r['part']}; bars {r['bars'][0]}-{r['bars'][1]} ({r['time_s'][0]:.2f}-{r['time_s'][1]:.2f} s): "
              f"{' | '.join(r['chords'])}",
              f"prompt sent: {r['prompt']}",
-             f"source: General MIDI program {r['source_program']}" + (", held chords" if r["held_chords"] else ""),
-             f"all versions in a row (1 s gap, with recording + bass + drums): {r['all_in_a_row']}",
+             f"source: {src}" + (", held chords" if r["held_chords"] else ""),
+             *(f"note: {n}" for n in r["notes"]),
+             f"all versions in a row (1 s gap, with the recording and the other parts): {r['all_in_a_row']}",
              "versions (in this order):"]
     for i, f in enumerate(r["files"], 1):
-        lines.append(f"  {i}. {f['version']}: mix {f['mix']} | instrument only {f['instrument_only']}")
+        lines.append(f"  {i}. {f['version']}: mix {f['mix']} | {r['part']} only {f['instrument_only']}")
     lines.append("Tell the user in simple words: 1 = the normal MIDI sound, then the real-instrument versions; "
                  "lower strength = closer to the original notes and timing. Ask which they like.")
     return "\n".join(lines)

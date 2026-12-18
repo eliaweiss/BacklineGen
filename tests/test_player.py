@@ -282,6 +282,7 @@ def test_card_audio_fits_the_message(tmp_path, monkeypatch):
         monkeypatch.setattr(player, "CARD_AUDIO_MAX", int(total * share))
         _, uris, same = player.build_multi(paths, tmp_path / "c", "t")
         assert len(uris) == 4 and sum(map(len, uris)) <= total * share and same == files
+        assert all(u.startswith("data:audio/ogg;base64,") for u in uris)  # lighter copies are Opus
     monkeypatch.setattr(player, "CARD_AUDIO_MAX", 1000)  # nothing fits: the usual files, fetched by the card
     assert player.build_multi(paths, tmp_path / "c", "t")[1] == full
 
@@ -310,5 +311,6 @@ def test_player_opens_with_preset_mixer(tmp_path, monkeypatch):
         server.audio_player(None, audio=files, labels=["Guitar", "Rhodes"], lanes={"Keys": {"volume": 1}})
     with pytest.raises(Exception, match="2 or more lanes"):
         server.audio_player(None, audio=files[0], lanes={"a": {"volume": 1}})
+    assert res.structured_content["open_args"] == {"audio": files, "labels": ["a", "b"]}  # for "Copy mix"
     html = (pathlib.Path(server.__file__).parent / "ui" / "player.html").read_text()
-    assert "data.lane_mix" in html  # the card reads the presets
+    assert "data.lane_mix" in html and 'id="mixCopy"' in html  # the card reads presets and copies its mix

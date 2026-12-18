@@ -152,15 +152,17 @@ brew install rubberband
 
 Elsewhere set `BACKLINEGEN_SA3_DIR` to the `optimized/mlx` folder.
 
-### Real-instrument chord samples
+### Real-instrument samples (any part, any instrument)
 
-The keys part uses a General MIDI soundfont. `instrument_sample` (MCP) plays a few bars of it with the
-closest MIDI sound (held chords for organ, strings, pads) and lets Stable Audio 3 re-play that audio as a
-described instrument ("Hammond B3 organ with a rotary Leslie speaker"). How much the model may change it
-("strength"), measured on a Hammond test: 0.3 and 0.4 keep the chords and the timing, 0.5 keeps the
-chords but not the timing, 0.6 and more changes the chords. Samples (MIDI version, 0.3, 0.4, each alone
-and mixed with the recording, bass and drums, plus all in a row) go to `<project>/samples/`; about 10 s
-for 8 bars on an M2. The project itself is not changed.
+Bass, keys and drums use a General MIDI soundfont. `instrument_sample` (MCP) plays a few bars of one part
+with the closest MIDI sound and lets Stable Audio 3 re-play that audio as a described instrument: chords
+("Hammond B3 organ with a rotary Leslie speaker", "Rhodes", "strings"), bass ("fretless bass", "upright
+bass"), drums ("real jazz kit"), a melody written from the chords ("flute", "alto sax", "violin"), or the
+recording itself ("my guitar as a flute"). Any instrument is accepted; the part follows from its name. How much the
+model may change it ("strength"), measured on Hammond and fretless tests: 0.3 and 0.4 keep the notes and the
+timing, 0.5 keeps the notes but not the timing, 0.6 and more changes the notes. Samples (MIDI version, 0.3,
+0.4, each alone and mixed with the recording and the other parts, plus all in a row) go to
+`<project>/samples/`; about 10 s for 8 bars on an M2. The project itself is not changed.
 
 **Fixing chords:** open `chords.csv`, change the `chord` column (e.g. `Dm` -> `D5`, `G` -> `G7`,
 `C/E`, `N` for no chord, `Dm F` for one chord per beat group) and run the same command again. Your edits are kept; only the MIDI and
@@ -192,7 +194,7 @@ Tools:
 |---|---|
 | Backing track | `analyze`, `diagnose`, `chart`, `chord_timeline`, `beats`, `set_timing` (meter, phase, chord rate, `resync`, downbeat `anchors`), `set_chords`, `render`, `project_info` |
 | AI drum loops (Stable Audio 3, local) | `drum_loop` - drums of a kind from a text prompt, cut to the song's bars and warped onto its beats |
-| Real-instrument chord samples (Stable Audio 3, local) | `instrument_sample` - a few bars of the keys part re-played as a described instrument (Hammond, Rhodes, strings, ...), with the recording, bass and drums |
+| Real-instrument samples (Stable Audio 3, local) | `instrument_sample` - a few bars of one part (chords, bass or drums) re-played as any described instrument (Hammond, Rhodes, fretless bass, jazz kit, ...), with the recording and the other parts |
 | Stem separation (Demucs) | `separate_stems` (all stems or one stem + the rest; can feed a stem into a project), `set_source` |
 | Audio preprocessing (FFmpeg) | `audio_info` (format, LUFS, true peak, clipping), `preprocess_audio` (trim, mono, resample, high/low-pass, denoise - fixed or learned from a noise sample of the file -, gain, loudness/peak normalise, pitch shift in cents, tempo, fades), `find_noise_sample` (quietest steady stretches as candidate noise samples, with a hiss / ringing notes / playing verdict) |
 | AI noise reduction (local models) | `denoise_music` (Mel-Band Roformer, normal / aggressive; can feed the result into a project), `denoise_speech` (DeepFilterNet 3, voice only) |

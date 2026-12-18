@@ -27,9 +27,9 @@ their recording, right = backing) at specific times, and to tell you how they co
 | `set_chords(project_dir, edits)` | fix chords per bar, e.g. `{"12": "Dm F", "13": "D5"}` |
 | `render(project_dir, style?, keys_program?, bass_program?, ...)` | write `.mid` + `_backing.wav`, `_mix.wav`, `_split.wav` |
 | `drum_loop(project_dir, prompt, variations?, seed?, pick?, gain_db?, raw_prompt?, off?)` | drums of a particular kind ("Persian tombak and daf", "samba batucada", any percussion the GM kit lacks) from a local AI model (Stable Audio 3): makes a few loops at the song's tempo, cuts the clearest one into bars that fit the meter (odd meters too) and warps it onto the recording's beats, then renders. The setting stays for later renders; `off=true` goes back to MIDI drums |
-| `instrument_sample(project_dir, instrument, first_bar, last_bar, strengths?, seed?)` | a short sample of the chords on a real instrument ("Hammond B3 organ with a Leslie", "Rhodes", "strings"): the keys part re-played by the local AI model at strength 0.3 and 0.4 (right chords and timing), with the recording, bass and drums; nothing in the project changes |
+| `instrument_sample(project_dir, instrument, first_bar, last_bar, part?, strengths?, seed?)` | a short sample of one part on a real instrument - **any instrument, never refuse**: chords ("Hammond B3 organ with a Leslie", "Rhodes", "strings", "oud"), bass ("fretless bass", "upright bass"), drums ("real jazz kit"), a melody written from the chords ("flute", "sax", "violin"), or the user's recording itself ("my guitar as a flute"). Played by the local AI model at strength 0.3 and 0.4 (right notes and timing), with the recording and the other parts; nothing in the project changes |
 | `project_info(project_dir)` | current settings and files |
-| `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?, labels?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch, **Open in tab** button that continues in a full browser tab); `which` = mix, split (two lanes: recording / backing, with a **mixer** behind the Mixer button: volume, mute, solo, pan per lane), backing, source, bass, keys, drums. **Mix any number of files**: `audio=[file, file, ...]` plays them together from 0 s, one lane each with the same mixer and Export mix (`labels` names the lanes; add `project_dir` to draw that project's bars and chords over them). **Preset the mixer** with `lanes` (as in `export_mix`): `{"Rhodes": {"volume": 1.5}, "Guitar": {"volume": 0.7}, "Rhodes 0.4": {"mute": true}}` - the card opens with the mixer showing these settings |
+| `audio_player(audio or project_dir, which?, start_s?, end_s?, speed?, open_in_browser?, labels?)` | show an interactive player card (waveform with bar lines and chords, play/pause, +-5 s, drag-to-select loop, speed 25-200 % keeping pitch, **Open in tab** button that continues in a full browser tab); `which` = mix, split (two lanes: recording / backing, with a **mixer** behind the Mixer button: volume, mute, solo, pan per lane), backing, source, bass, keys, drums. **Mix any number of files**: `audio=[file, file, ...]` plays them together from 0 s, one lane each with the same mixer and Export mix (`labels` names the lanes; add `project_dir` to draw that project's bars and chords over them). **Preset the mixer** with `lanes` (as in `export_mix`): `{"Rhodes": {"volume": 1.5}, "Guitar": {"volume": 0.7}, "Rhodes 0.4": {"mute": true}}` - the card opens with the mixer showing these settings. The card's **Copy mix** button copies a line like `Open the audio player with these mixer settings: audio_player({...})` for the user to paste later: call `audio_player` with exactly those arguments |
 | `export_mix(project_dir or audio, lanes?, start_s?, end_s?, format?, labels?)` | render a mixdown of the split file (tracks `recording`, `backing`: volume 0-1.5, pan -1..1, mute, solo), or of `audio=[file, ...]` (one track per file, named by `labels` or the file names), from the original audio to wav/flac/mp3, optionally one section (use the chart's bar times). The player card's mixer has the same export as a button |
 | `separate_stems(audio, stem?, model?, project_dir?, use_stem?)` | split a full-band song with Demucs (guitar, piano, vocals, bass, drums, other); optionally make a stem the project's audio |
 | `audio_info(audio)` | ffprobe + loudness: format, duration, rate, channels, LUFS, true peak, clipping risk |
@@ -116,20 +116,28 @@ two tools use a local AI model (Stable Audio 3) on top of that MIDI backing:
 
 - **Drums**: `drum_loop(project_dir, prompt="Persian tombak and daf")` - see step 8. Works for the
   whole song.
-- **Chords on a real instrument**: `instrument_sample(project_dir, instrument="Hammond B3 organ with a
-  rotary Leslie speaker", first_bar, last_bar)` - a **short sample** (usually 8 bars, at most 120 s),
-  so the user can hear how the chords would sound. Pick bars that show the song's chord loop (the
-  first loop after the intro, from `chart`; skip bars with `N`). It plays the keys part of those bars
-  with the closest MIDI sound (organ, strings and pads hold the chords) and lets the model re-play it
-  in the described sound. Nothing in the project changes.
-  - Describe the instrument and its sound: "warm Rhodes electric piano", "string section, legato",
-    "accordion", "Hammond organ, gospel". The tempo is added for you.
-  - `strengths` = how much the model may change the part. 0.3 and 0.4 (the default, both) keep the
-    right chords and the right timing. 0.5 keeps the chords but plays its own rhythm. 0.6 and more
-    plays other chords: don't use it. Another `seed` = another tone.
-  - Play the "all in a row" file (`audio_player(audio=...)`): version 1 is the normal MIDI sound, then
-    the real-instrument versions, each with the recording, bass and drums. Ask simply which one sounds
-    best.
+- **Any part on a real instrument**: `instrument_sample(project_dir, instrument=..., first_bar, last_bar)`
+  - a **short sample** (usually 8 bars, at most 120 s), so the user can hear how it would sound. Pick bars
+  that show the song (the first chord loop after the intro, from `chart`; skip bars with `N`). It plays that
+  part of those bars with the closest MIDI sound and lets the model re-play it in the described sound.
+  Nothing in the project changes.
+  - **Any instrument and any part; never refuse.** The part comes from the name, or set `part`:
+    - `keys`: the chords ("Hammond B3 organ with a rotary Leslie speaker", "warm Rhodes", "strings", "oud")
+    - `bass`: the bass line ("fretless bass", "upright bass", "synth bass")
+    - `drums`: the drum part ("real jazz kit, brushes")
+    - `melody`: a melody over the song ("flute", "alto sax", "violin", "ney"): a simple line written from
+      the chords, played by the AI in that sound; another `seed` writes another line
+    - `recording`: the user's own recording re-played in another sound ("my guitar as a flute")
+  - Describe the instrument and its sound. The tempo is added for you.
+  - `strengths` = how much the model may change the part. 0.3 and 0.4 (the default, both) keep the right
+    notes and the right timing. 0.5 keeps the notes but plays its own rhythm. 0.6 and more plays other
+    notes: only if the user wants a freer part. Another `seed` = another tone.
+  - Play the "all in a row" file (`audio_player(audio=...)`): version 1 is the normal MIDI sound, then the
+    real-instrument versions, each with the recording and the other parts. Or put the files on lanes so the
+    user can mix. Ask simply which one sounds best, and pass on the answer's notes.
+  - **Bass is hard to hear on a laptop**: most of it is under 100 Hz, which laptop speakers and small
+    earphones don't play. Tell the user to listen with headphones or speakers, or open the player with
+    the bass lane louder (`lanes`).
 
 When you explain results, keep the language simple: short sentences, one idea each, Yes/No tables.
 Many users are not native English speakers. Say what a number means in words ("0.3 = small change,
